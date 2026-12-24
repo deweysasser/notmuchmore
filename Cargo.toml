@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/fts5-pretok"]
+
+[package]
+name = "notmuchmore"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A mail indexer compatible with notmuch"
+
+[dependencies]
+chrono = "0.4"
+crossbeam-channel = "0.5"
+flate2 = "1"
+fts5-pretok = { path = "crates/fts5-pretok" }
+mail-parser = "1.0"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rust-stemmers = "1.2"
+sha1 = "0.11"
+signal-hook = "0.3"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+debug = "line-tables-only"

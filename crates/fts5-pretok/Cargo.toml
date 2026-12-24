@@ -1,0 +1,9 @@
+[package]
+name = "fts5-pretok"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SQLite FTS5 tokenizer for text that was tokenized beforehand"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
