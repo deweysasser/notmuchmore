@@ -548,7 +548,7 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
 - **QRY-13** Double quotes protect spaces and special characters in exact
   values, regexes and subqueries. A literal `"` inside is doubled:
   `tag:"""quoted tag"""`. **[D]**
-- **QRY-17** If the whole query is `id:` and text without ASCII whitespace, that
+- **QRY-17** If the whole query is `id:` and text without a space, tab, CR or LF, that
   text is the ID, whatever is in it: `id:a)b@x`, `id:zz)OR(tag:inbox`. The sender
   chooses the ID, so a line printed by `search` must not act as query syntax.
   **[R, deviation]** notmuch finds nothing for these. **[O]** A complete quoted

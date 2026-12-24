@@ -491,8 +491,11 @@ pub struct Query {
 /// such lines from `search` to `tag`, and the sender chose the ID, so nothing in
 /// it may act as query syntax.
 fn lone_id(text: &str) -> Option<&str> {
-    let id = text.trim_ascii().strip_prefix("id:")?;
-    if id.is_empty() || id.contains(|c: char| c.is_ascii_whitespace()) {
+    // Just what the indexer removes from IDs. Any other blank, such as a form
+    // feed, can be part of one.
+    let blank = [' ', '\t', '\r', '\n'];
+    let id = text.trim_matches(blank).strip_prefix("id:")?;
+    if id.is_empty() || id.contains(blank) {
         return None;
     }
     let is_quoted = id
@@ -941,6 +944,8 @@ mod tests {
             "\"zz\"\"OR(tag:inbox)",
             "zz)\u{a0}or\u{a0}(tag:inbox",
             "/a/",
+            "zz\u{c}or\u{c}tag:inbox",
+            "zz\u{b}or\u{b}tag:inbox\u{c}",
         ] {
             assert_eq!(ids(&format!("id:{id}")), [id]);
             assert_eq!(ids(&format!(" id:{id}\n")), [id]);

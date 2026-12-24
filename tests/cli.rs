@@ -192,7 +192,14 @@ fn file_names_that_are_not_text() {
 #[test]
 fn printed_ids_are_raw_and_find_their_message() {
     let h = Home::new(1);
-    let ids = ["a)b@x", "a(b@x", "a\"b@x", "\"lead@x", "zz)OR(tag:inbox"];
+    let ids = [
+        "a)b@x",
+        "a(b@x",
+        "a\"b@x",
+        "\"lead@x",
+        "zz)OR(tag:inbox",
+        "zz\u{c}or\u{c}tag:new",
+    ];
     for (i, id) in ids.iter().enumerate() {
         let text = format!("From: a@x\nSubject: s\nMessage-ID: <{id}>\n\nhi\n");
         std::fs::write(h.path().join(format!("mail/f0/cur/odd{i}:2,S")), text).unwrap();
