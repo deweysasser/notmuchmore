@@ -1,6 +1,6 @@
 //! Configuration (§3): the key file, where it is, and what overrides what.
 
-use crate::error::{Error, IoContext, Result};
+use crate::error::{Error, Result};
 use crate::message::IndexConfig;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
@@ -217,6 +217,7 @@ pub struct Paths {
     pub database: PathBuf,
     /// Directory holding the index itself.
     pub index_dir: PathBuf,
+    pub hook_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -285,7 +286,7 @@ impl Config {
         Some(match key {
             "database.path" => show(paths()?.database),
             "database.mail_root" => show(paths()?.mail_root),
-            "database.hook_dir" => show(paths()?.index_dir.join("hooks")),
+            "database.hook_dir" => show(paths()?.hook_dir),
             "database.backup_dir" => show(paths()?.index_dir.join("backups")),
             "database.autocommit" => "8000".into(),
             "user.name" => self.env.get("NAME")?.to_string_lossy().into_owned(),
@@ -463,10 +464,23 @@ impl Config {
         } else {
             database.join(".notmuch")
         };
+        let hook_dir = match configured("database.hook_dir") {
+            Some(p) => absolute(p.into())?,
+            None => {
+                let base = self
+                    .env
+                    .path("XDG_CONFIG_HOME")
+                    .or_else(|| Some(home.as_ref().ok()?.join(".config")));
+                base.map(|b| b.join("notmuch").join(profile(&self.env)).join("hooks"))
+                    .filter(|p| p.is_absolute() && p.is_dir())
+                    .unwrap_or_else(|| index_dir.join("hooks"))
+            }
+        };
         Ok(Paths {
             mail_root,
             database,
             index_dir,
+            hook_dir,
         })
     }
 
@@ -549,11 +563,6 @@ pub fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         Error::Io(target.clone(), e)
     })
-}
-
-/// Reads a whole file, naming it on failure.
-pub fn read_file(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).at(path)
 }
 
 #[cfg(test)]

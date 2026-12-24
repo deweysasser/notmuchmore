@@ -9,7 +9,7 @@ use crate::message::{self, Doc, IndexConfig};
 use crate::store::{Added, FilePath, MessageId, Removed, Store, Tag, Tx, files_of, tags_of};
 use crate::text::Tokenizer;
 use crate::{hooks, maildir, scan};
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 /// How often a running job checks for waiting writers (TXN-9).
 const YIELD_CHECK: Duration = Duration::from_millis(20);
 const MAX_THREADS: usize = 8;
+/// Parsed messages waiting to be written, per thread.
+const WINDOW: usize = 64;
 /// How often to rescan when files move while we look.
 const MAX_PASSES: usize = 3;
 
@@ -70,6 +72,81 @@ fn read(path: &Path, cfg: &IndexConfig, tok: &mut Tokenizer) -> Parsed {
     }
 }
 
+/// Runs work on several threads and yields the results in order. At most
+/// `window` results exist at once, however slow the next one is.
+struct Pipeline<T> {
+    results: Receiver<(usize, T)>,
+    /// Each result taken allows one more to be made. Dropping this ends the
+    /// workers.
+    permits: Sender<()>,
+    early: BTreeMap<usize, T>,
+    next: usize,
+}
+
+impl<T: Send> Pipeline<T> {
+    fn start<'s, S>(
+        scope: &'s std::thread::Scope<'s, '_>,
+        threads: usize,
+        window: usize,
+        count: usize,
+        init: impl Fn() -> S + Send + Copy + 's,
+        work: impl Fn(&mut S, usize) -> T + Send + Clone + 's,
+    ) -> Self
+    where
+        T: 's,
+    {
+        let (send, results) = crossbeam_channel::bounded(window);
+        let (permits, allowed) = crossbeam_channel::bounded(window);
+        for _ in 0..window {
+            permits.send(()).expect("room for every permit");
+        }
+        let claimed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..threads {
+            let (send, allowed, claimed, work) =
+                (send.clone(), allowed.clone(), claimed.clone(), work.clone());
+            scope.spawn(move || {
+                let mut state = init();
+                // The permit comes first, so that the lowest index not yet
+                // done always belongs to a worker that can finish it.
+                while allowed.recv().is_ok() {
+                    let i = claimed.fetch_add(1, Ordering::Relaxed);
+                    if i >= count || send.send((i, work(&mut state, i))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        Pipeline {
+            results,
+            permits,
+            early: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
+    /// The next result, or `None` if it is not ready within [`YIELD_CHECK`].
+    fn next(&mut self) -> Result<Option<T>> {
+        let deadline = Instant::now() + YIELD_CHECK;
+        loop {
+            if let Some(v) = self.early.remove(&self.next) {
+                self.next += 1;
+                // Fails only when no worker is left to need it.
+                let _ = self.permits.try_send(());
+                return Ok(Some(v));
+            }
+            match self.results.recv_deadline(deadline) {
+                Ok((i, v)) => {
+                    self.early.insert(i, v);
+                }
+                Err(RecvTimeoutError::Timeout) => return Ok(None),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::msg("Error: a parser thread stopped unexpectedly."));
+                }
+            }
+        }
+    }
+}
+
 struct Job<'a> {
     root: PathBuf,
     index: IndexConfig,
@@ -95,7 +172,7 @@ pub fn run(
             paths.mail_root.display()
         )));
     }
-    let hook_dir = PathBuf::from(config.get("database.hook_dir").unwrap_or_default());
+    let hook_dir = paths.hook_dir;
     if !options.no_hooks {
         hooks::run(&hook_dir, "pre-new", config_path)?;
     }
@@ -209,32 +286,20 @@ impl Job<'_> {
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(MAX_THREADS);
-        let next = AtomicUsize::new(0);
-        let (send, receive) = crossbeam_channel::bounded(64 * threads);
         let (root, index) = (self.root.clone(), self.index.clone());
         std::thread::scope(|scope| {
-            for _ in 0..threads {
-                let send = send.clone();
-                let (root, index, next) = (&root, &index, &next);
-                scope.spawn(move || {
-                    let mut tok = Tokenizer::new();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(file) = files.get(i) else { break };
-                        // Fails once the writer has stopped, for any reason.
-                        if send
-                            .send((i, read(&file.under(root), index, &mut tok)))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(send);
-            // `receive` moves in, so an error drops it and frees the parsers
+            let parse = |tok: &mut Tokenizer, i: usize| read(&files[i].under(&root), &index, tok);
+            let parsed = Pipeline::start(
+                scope,
+                threads,
+                WINDOW * threads,
+                files.len(),
+                Tokenizer::new,
+                parse,
+            );
+            // `parsed` moves in, so an error drops it and ends the parsers
             // instead of leaving them blocked (TXN-14).
-            self.write_all(store, files, receive)
+            self.write_all(store, files, parsed)
         })
     }
 
@@ -242,10 +307,9 @@ impl Job<'_> {
         &mut self,
         store: &mut Store,
         files: &[FilePath],
-        receive: Receiver<(usize, Parsed)>,
+        mut parsed: Pipeline<Parsed>,
     ) -> Result<()> {
         let mut tok = Tokenizer::new();
-        let mut early: BTreeMap<usize, Parsed> = BTreeMap::new();
         let mut done = 0;
         while done < files.len() && !self.interrupted() {
             store.write(|tx| {
@@ -253,26 +317,14 @@ impl Job<'_> {
                 let mut in_batch = 0;
                 let mut checked = Instant::now();
                 while done < files.len() {
-                    if let Some(parsed) = early.remove(&done) {
-                        self.add_one(tx, &files[done], parsed, &mut merge)?;
+                    if let Some(p) = parsed.next()? {
+                        self.add_one(tx, &files[done], p, &mut merge)?;
                         done += 1;
                         in_batch += 1;
                         if self.interrupted()
                             || (self.autocommit > 0 && in_batch >= self.autocommit)
                         {
                             break;
-                        }
-                    } else {
-                        match receive.recv_timeout(YIELD_CHECK) {
-                            Ok((i, parsed)) => {
-                                early.insert(i, parsed);
-                            }
-                            Err(RecvTimeoutError::Timeout) => {}
-                            Err(RecvTimeoutError::Disconnected) => {
-                                return Err(Error::msg(
-                                    "Error: a parser thread stopped unexpectedly.",
-                                ));
-                            }
                         }
                     }
                     if checked.elapsed() >= YIELD_CHECK {
@@ -781,5 +833,66 @@ mod tests {
             (m.hits("copy0"), m.hits("copy1499"), m.dump().len()),
             (1, 1, 1)
         );
+    }
+
+    #[test]
+    fn hooks_only_from_the_hook_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        // An empty setting must not mean "look in $PATH or here".
+        let mut m = Mail::with("hook_dir=\n");
+        let dir = m.root().join(".notmuch/hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pre-new"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(dir.join("pre-new"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(
+            m.run_with(NewOptions::default()).is_err(),
+            "falls back to the default directory"
+        );
+        assert!(hooks::run(Path::new(""), "true", None).is_err());
+        assert!(hooks::run(Path::new("rel"), "true", None).is_err());
+    }
+
+    #[test]
+    fn slow_message_does_not_let_others_pile_up() {
+        let (window, files) = (16, 2000);
+        let peak = AtomicUsize::new(0);
+        let out = in_order(4, window, files, |i, ahead| {
+            peak.fetch_max(ahead, Ordering::Relaxed);
+            if i == 0 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            i
+        });
+        assert_eq!(out, (0..files).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::Relaxed) <= window, "{peak:?}");
+    }
+
+    /// Drives [`Pipeline`] and returns what came out, in order.
+    fn in_order(
+        threads: usize,
+        window: usize,
+        n: usize,
+        work: impl Fn(usize, usize) -> usize + Sync,
+    ) -> Vec<usize> {
+        let written = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let mut p = Pipeline::start(
+                scope,
+                threads,
+                window,
+                n,
+                || (),
+                |(), i| work(i, i.saturating_sub(written.load(Ordering::Relaxed))),
+            );
+            let mut out = Vec::new();
+            while out.len() < n {
+                if let Some(v) = p.next().unwrap() {
+                    out.push(v);
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            out
+        })
     }
 }
