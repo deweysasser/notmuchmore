@@ -3,6 +3,7 @@
 use crate::error::{Error, IoContext, Result};
 use crate::lock::Lock;
 use crate::message::{COLUMNS, Doc};
+use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -141,6 +142,24 @@ fn folder_of(dir: &[u8]) -> &[u8] {
             .strip_suffix(b"/cur")
             .or_else(|| dir.strip_suffix(b"/new"))
             .unwrap_or(dir),
+    }
+}
+
+/// A write-ahead log up to this size stays when the index is closed.
+const SMALL_LOG: u64 = 1 << 20;
+
+/// Closing the last connection would copy the log into the database and
+/// delete it, which makes a single tag change wait for the disk five times
+/// instead of once. The log is as durable as the database, and the next
+/// connection reads it.
+impl Drop for Store {
+    fn drop(&mut self) {
+        let log = self.dir.join(format!("{FILE_NAME}-wal"));
+        let small = std::fs::metadata(log).is_ok_and(|m| m.len() <= SMALL_LOG);
+        // If this fails, closing is only slower.
+        let _ = self
+            .conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, small);
     }
 }
 
@@ -1113,5 +1132,26 @@ pub(crate) mod tests {
     fn commits_survive_power_loss() {
         let (_dir, s) = store();
         assert_eq!(number(&s, "PRAGMA synchronous"), 2);
+    }
+
+    #[test]
+    fn a_small_log_stays_and_a_big_one_does_not() {
+        let (dir, mut s) = store();
+        let log = dir.path().join("idx").join(format!("{FILE_NAME}-wal"));
+        let reopen = || Store::open(&dir.path().join("idx")).unwrap();
+        drop(reopen());
+        add(&mut s, "1", &doc("a", &[], "alpha"));
+        drop(s);
+        let mut s = reopen();
+        assert_eq!(matches(&s, "alpha"), 1);
+        add(&mut s, "2", &doc("b", &[], ""));
+        drop(s);
+        assert!(log.exists());
+        let mut s = reopen();
+        let words: String = (0..200_000).map(|i| format!("w{i} ")).collect();
+        add(&mut s, "3", &doc("c", &[], &words));
+        drop(s);
+        assert!(!log.exists());
+        assert_eq!(matches(&reopen(), "w1"), 1);
     }
 }

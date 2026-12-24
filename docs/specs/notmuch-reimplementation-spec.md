@@ -211,7 +211,7 @@ The logical schema is engine-independent. **[R, derived from D/O]**
 | message_id | Unique; no angle brackets |
 | thread_id | |
 | is_ghost | |
-| timestamp | From `Date:`, seconds UTC. `0` if missing or unparsable **[O]** |
+| timestamp | From `Date:`, seconds UTC. `0` if missing or unparsable. Accept the common non-standard forms: no zone, `asctime`, ISO 8601, `m/d/y`, short years **[O]** |
 | from, subject | Cached, decoded headers. Search MUST NOT open mail files for these **[D]** |
 | lastmod | |
 | parent_id | In-reply-to choice (§7) |
@@ -417,7 +417,15 @@ warn about unmounted mail stores.
   the mail root. **[D]**
 - **NEW-12** A broken symlink or unreadable file SHOULD be a warning, not fatal.
   The run continues, skips the removal phase for that directory, and exits
-  1. **[R; deviation]**
+  1. **[R; deviation]** The directory, or the folder that could not be listed,
+  is looked at again on the next run even if nothing above it changed.
+- **NEW-18** While anything but a broken link could not be read, a message whose
+  last file is missing MUST be kept: the unreadable file may be where it
+  moved. **[R]**
+- **NEW-19** Outside `cur` and `new`, a file name can be reused for another
+  message (`pack` in MH). Detect it, and keep both messages' tags right.
+  notmuch 0.38.3 loses the second message. **[R; fixes a notmuch bug]**
+- **NEW-20** A changed `new.ignore` causes a full scan. **[R; result as in O]**
 - **NEW-13** Detect symlink cycles. **[R]**
 
 ### 6.3 Interruption and errors
@@ -454,6 +462,8 @@ No new mail. Removed 1 message. Detected 1 file rename.
   missing ancestor therefore share a thread. **[D/O]**
 - **THR-4** When a ghost's message arrives, it takes over the ghost's record and
   thread. **[D/O]**
+- **THR-12** Follow at most 100 IDs per message: the first and the last 99.
+  Otherwise one hostile message could join thousands of threads. **[R; limit]**
 - **THR-5** On a merge, the surviving thread ID is the lowest. **[R; consistent
   with O]**
 - **THR-6** Never thread by subject. **[O]**
@@ -503,6 +513,14 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
   | `from:a from:b` | OR |
   | `tag:x tag:y` | **OR** — surprising, but documented and relied on |
   | `tag:x and tag:y` | AND |
+  | `tag:x is:y` | AND: the prefixes differ as written |
+  | `tag:x not tag:y tag:z` | x, and neither y nor z: `not` covers the whole run of terms up to the next operator |
+  | `tag:x -tag:y tag:z` | (x or z), and not y: `-` covers one term |
+  | `tag:x not not tag:y` | AND. 0.38.3 drops `tag:x`; not reproduced |
+
+- **QRY-16** A term with no words to look for (`--`), or with a word too long to
+  be indexed, matches nothing, with a warning. Under `not`, `-` or `xor` it is
+  an error, since it would match everything. **[R]**
 
 - **QRY-4** Unbalanced parentheses are tolerated. **[O]** A dangling operator is
   an error. **[O]**
@@ -1016,6 +1034,10 @@ lines and `#` lines are skipped.
 - **RST-4** Sync maildir flags if enabled. **[D]**
 - **RST-6** Look up each ID as given, then as a legacy ID (DAT-8). This applies to
   tag and property lines. **[R]**
+- **RST-7** Settings other than saved searches are restored only with an explicit
+  `--include=config`, each is reported, and values that would make later
+  commands fail are refused. A dump can come from someone else, and
+  `new.ignore` could hide all new mail. **[R; deviation]**
 - **RST-5** MUST accept dumps from versions 1–3, including older ones without a
   header. **[R]**
 

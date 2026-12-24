@@ -82,12 +82,13 @@ fn month(word: &str) -> Option<u32> {
         .map(|n| n as u32 + 1)
 }
 
-/// Years of two digits are from 1950 to 2049, and of three after 1900.
+/// Years below 50 are after 2000 and other short ones after 1900, also if
+/// written with zeros in front.
 fn year(word: &str) -> Option<i32> {
     let n: i32 = word.parse().ok()?;
-    Some(match word.len() {
-        1 | 2 if n < 50 => n + 2000,
-        1..=3 => n + 1900,
+    Some(match n {
+        0..50 => n + 2000,
+        50..1000 => n + 1900,
         _ => n,
     })
 }

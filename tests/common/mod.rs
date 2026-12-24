@@ -1,5 +1,7 @@
 //! A home directory with mail, and the real program run on it.
 
+#![allow(dead_code)] // Each test program uses only some of this.
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
