@@ -1,0 +1,292 @@
+//! Raw header fields and the ID rules (§4.1).
+//!
+//! We read these ourselves because a wrong Message-ID loses that message's
+//! tags on migration, and general mail parsers differ from notmuch on
+//! malformed ones.
+
+use sha1::{Digest, Sha1};
+
+/// notmuch replaces longer IDs with a hash (DAT-8).
+const NOTMUCH_MAX_ID: usize = 189;
+
+/// The fields of one header block, unparsed.
+pub struct Fields<'a> {
+    fields: Vec<(&'a [u8], &'a [u8])>,
+}
+
+fn field(line: &[u8]) -> Option<(&[u8], usize)> {
+    let colon = line.iter().position(|&b| b == b':')?;
+    let name = line[..colon].trim_ascii_end();
+    let ok = !name.is_empty() && name.iter().all(|b| (0x21..=0x7e).contains(b));
+    ok.then_some((name, colon + 1))
+}
+
+impl<'a> Fields<'a> {
+    /// Reads fields up to the first blank line. Returns `None` if the first
+    /// line is not a field. Later lines that are not fields are skipped.
+    pub fn read(raw: &'a [u8]) -> Option<Self> {
+        let mut fields: Vec<(&[u8], &[u8])> = Vec::new();
+        let mut pos = 0;
+        let mut open: Option<(&[u8], usize)> = None;
+        loop {
+            let end = raw[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(raw.len(), |n| pos + n + 1);
+            let line = &raw[pos..end];
+            let folded = matches!(line.first(), Some(b' ' | b'\t'));
+            if !(folded && open.is_some()) {
+                if let Some((name, from)) = open.take() {
+                    fields.push((name, &raw[from..pos]));
+                }
+                if line.trim_ascii().is_empty() {
+                    break;
+                }
+                match field(line) {
+                    Some((name, n)) => open = Some((name, pos + n)),
+                    None if fields.is_empty() => return None,
+                    None => {}
+                }
+            }
+            pos = end;
+        }
+        (!fields.is_empty()).then_some(Fields { fields })
+    }
+
+    /// The first field with this name.
+    pub fn first(&self, name: &str) -> Option<&'a [u8]> {
+        self.all(name).next()
+    }
+
+    /// Every field with this name, in order.
+    pub fn all<'n>(&self, name: &'n str) -> impl Iterator<Item = &'a [u8]> + use<'a, 'n, '_> {
+        self.fields
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|(_, v)| *v)
+    }
+
+    /// A file is mail if From, To or Subject says something.
+    pub fn is_mail(&self) -> bool {
+        ["From", "To", "Subject"]
+            .iter()
+            .any(|n| self.first(n).is_some_and(|v| !v.trim_ascii().is_empty()))
+    }
+}
+
+/// Skips white space and nested `(comments)`.
+fn skip_comments(mut v: &[u8]) -> &[u8] {
+    loop {
+        v = v.trim_ascii_start();
+        if v.first() != Some(&b'(') {
+            return v;
+        }
+        let mut depth = 0usize;
+        let mut end = v.len();
+        let mut escaped = false;
+        for (i, b) in v.iter().enumerate() {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        v = &v[end..];
+    }
+}
+
+fn without_space(v: &[u8]) -> String {
+    let kept: Vec<u8> = v
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+/// The ID in a Message-ID field, or `None` if it is empty. The odd cases
+/// follow notmuch, as observed, so that its tags still find their messages.
+pub fn parse_message_id(value: &[u8]) -> Option<String> {
+    let v = skip_comments(value).trim_ascii_end();
+    let id = match v.strip_prefix(b"<") {
+        None => {
+            let line: Vec<u8> = v
+                .iter()
+                .copied()
+                .filter(|b| !matches!(b, b'\r' | b'\n'))
+                .collect();
+            String::from_utf8_lossy(&line).into_owned()
+        }
+        Some(rest) => match rest.iter().position(|&b| b == b'>') {
+            None => without_space(rest),
+            Some(end) => {
+                let inner = without_space(&rest[..end]);
+                if inner.contains('@') || inner.starts_with('<') {
+                    inner
+                } else {
+                    without_space(v)
+                }
+            }
+        },
+    };
+    (!id.is_empty()).then_some(id)
+}
+
+/// The IDs in a References or In-Reply-To field. Only bracketed IDs count.
+pub fn parse_references(value: &[u8]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = value;
+    loop {
+        rest = skip_comments(rest);
+        match rest.first() {
+            None => return ids,
+            Some(b'<') => {
+                let end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
+                let id = without_space(&rest[1..end]);
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+                rest = rest.get(end + 1..).unwrap_or_default();
+            }
+            Some(_) => rest = &rest[1..],
+        }
+    }
+}
+
+/// Whether an In-Reply-To value is exactly one well-formed `<id>` (THR-7).
+pub fn is_single_id(value: &[u8]) -> bool {
+    let v = value.trim_ascii();
+    v.len() > 2
+        && v.starts_with(b"<")
+        && v.ends_with(b">")
+        && !v[1..v.len() - 1].iter().any(|b| b"<> \t\r\n".contains(b))
+}
+
+fn sha1_id(parts: &[&[u8]]) -> String {
+    let mut h = Sha1::new();
+    for p in parts {
+        h.update(p);
+    }
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("notmuch-sha1-{hex}")
+}
+
+/// The ID for a file without one (DAT-6).
+pub fn file_id(file: &[u8]) -> String {
+    sha1_id(&[file])
+}
+
+/// What notmuch calls a message with an over-long ID (DAT-8). Its hash covers
+/// the string's trailing NUL; reproduced here only so that tags can migrate.
+pub fn legacy_id(id: &str) -> Option<String> {
+    (id.len() > NOTMUCH_MAX_ID).then(|| sha1_id(&[id.as_bytes(), b"\0"]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_ids_as_observed() {
+        for (value, want) in [
+            ("<a b@x>", "ab@x"),
+            ("<<c@x>", "<c@x"),
+            ("<d@x>>", "d@x"),
+            ("e@x", "e@x"),
+            ("f@x (comment)", "f@x (comment)"),
+            ("(c1) <g@x>", "g@x"),
+            ("\"q\"@x", "\"q\"@x"),
+            ("<h@x> <i@x>", "h@x"),
+            ("<>", "<>"),
+            ("<j", "j"),
+            ("k l", "k l"),
+            ("<m@[1.2.3.4]>", "m@[1.2.3.4]"),
+            ("<n@x\r\n y>", "n@xy"),
+            ("<o(p)q@x>", "o(p)q@x"),
+            ("<\"r s\"@x>", "\"rs\"@x"),
+            ("<<s>@t>", "<s"),
+            ("<v>", "<v>"),
+            ("<w@x>.junk", "w@x"),
+        ] {
+            assert_eq!(
+                parse_message_id(value.as_bytes()).as_deref(),
+                Some(want),
+                "{value}"
+            );
+        }
+        assert_eq!(parse_message_id(b" \r\n"), None);
+        assert_eq!(parse_message_id(b"((unclosed"), None);
+    }
+
+    #[test]
+    fn references_as_observed() {
+        for (value, want) in [
+            ("<a@r1> <b@r1>", vec!["a@r1", "b@r1"]),
+            ("c@r2 d@r2", vec![]),
+            ("<e @r3>", vec!["e@r3"]),
+            ("\"phr\" <f@r4>, <g@r4>", vec!["f@r4", "g@r4"]),
+            ("<h@r5><i@r5>", vec!["h@r5", "i@r5"]),
+            ("text about <j@r6>; k@r6", vec!["j@r6"]),
+            ("<l@r7", vec!["l@r7"]),
+            ("(cmt <m@r8>) <n@r8>", vec!["n@r8"]),
+            ("<p@r9> junk <q@r9", vec!["p@r9", "q@r9"]),
+            ("<<s@r10>>", vec!["<s@r10"]),
+        ] {
+            assert_eq!(parse_references(value.as_bytes()), want, "{value}");
+        }
+    }
+
+    #[test]
+    fn single_id() {
+        assert!(is_single_id(b" <a@x>\r\n"));
+        for v in ["", "<>", "a@x", "<a@x> <b@x>", "Mail of Monday <a@x>"] {
+            assert!(!is_single_id(v.as_bytes()), "{v}");
+        }
+    }
+
+    #[test]
+    fn hashes() {
+        assert_eq!(
+            file_id(b"abc"),
+            "notmuch-sha1-a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(legacy_id(&"x".repeat(189)), None);
+        let id = "x".repeat(190);
+        assert_eq!(legacy_id(&id), Some(file_id(format!("{id}\0").as_bytes())));
+    }
+
+    #[test]
+    fn fields() {
+        let f = Fields::read(
+            b"From: a\r\ngarbage\r\nSubject: one\r\n two\r\nsubject: 2\r\n\r\nTo: body",
+        )
+        .unwrap();
+        assert_eq!(f.first("SUBJECT"), Some(&b" one\r\n two\r\n"[..]));
+        assert_eq!(f.all("subject").count(), 2);
+        assert_eq!(f.first("To"), None);
+        for bad in [
+            "",
+            "\nFrom: x\n",
+            " lead\nFrom: x\n",
+            "garbage line\nFrom: x\n",
+            ":\n",
+        ] {
+            assert!(Fields::read(bad.as_bytes()).is_none(), "{bad:?}");
+        }
+        let mail = |s: &str| Fields::read(s.as_bytes()).is_some_and(|f| f.is_mail());
+        assert!(mail("To: x") && mail("Subject: y\n") && mail("From: z\ngarbage\n"));
+        assert!(
+            !mail("Foo: bar\n")
+                && !mail("From:\nSubject: \nMessage-ID: <a@x>\n")
+                && !mail("Date: now\n")
+        );
+    }
+}

@@ -15,6 +15,7 @@ flate2 = "1"
 fts5-pretok = { path = "crates/fts5-pretok" }
 mail-parser = "1.0"
 rusqlite = { version = "0.44", features = ["bundled"] }
+regex = "1"
 rust-stemmers = "1.2"
 sha1 = "0.11"
 signal-hook = "0.3"

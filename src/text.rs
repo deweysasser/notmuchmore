@@ -140,6 +140,7 @@ impl Tokenizer {
 pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 2);
     let mut rest = html;
+    let mut tags = TagScanner { quotes: true };
     while let Some(lt) = rest.find('<') {
         decode_entities(&rest[..lt], &mut out);
         let tag = &rest[lt..];
@@ -158,9 +159,9 @@ pub fn html_to_text(html: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        rest = &tag[tag_end(tag)..];
+        rest = &tag[tags.end(tag)..];
         if name == "script" || name == "style" {
-            rest = after_close(rest, &name);
+            rest = after_close(rest, &name, &mut tags);
         }
         if !is_inline(&name) {
             out.push(' ');
@@ -170,33 +171,45 @@ pub fn html_to_text(html: &str) -> String {
     out
 }
 
-/// Offset just past a tag, honoring quoted attribute values.
-fn tag_end(tag: &str) -> usize {
-    let mut quote = None;
-    let mut after_eq = false;
-    for (i, b) in tag.bytes().enumerate() {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'>' => return i + 1,
-            None if after_eq && (b == b'"' || b == b'\'') => quote = Some(b),
-            None => {}
-        }
-        if !b.is_ascii_whitespace() {
-            after_eq = b == b'=';
-        }
-    }
-    // An unclosed quote must not swallow the rest of the message.
-    tag.find('>').map_or(tag.len(), |n| n + 1)
+/// Finds where tags end.
+struct TagScanner {
+    /// Cleared by the first quote that never closes. Rescanning to the end of
+    /// the text for every later tag would take quadratic time.
+    quotes: bool,
 }
 
-fn after_close<'a>(text: &'a str, name: &str) -> &'a str {
+impl TagScanner {
+    /// Offset just past a tag, honoring quoted attribute values.
+    fn end(&mut self, tag: &str) -> usize {
+        if self.quotes {
+            let mut quote = None;
+            let mut after_eq = false;
+            for (i, b) in tag.bytes().enumerate() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'>' => return i + 1,
+                    None if after_eq && (b == b'"' || b == b'\'') => quote = Some(b),
+                    None => {}
+                }
+                if !b.is_ascii_whitespace() {
+                    after_eq = b == b'=';
+                }
+            }
+            self.quotes = false;
+        }
+        // An unclosed quote must not swallow the rest of the message.
+        tag.find('>').map_or(tag.len(), |n| n + 1)
+    }
+}
+
+fn after_close<'a>(text: &'a str, name: &str, tags: &mut TagScanner) -> &'a str {
     let mut from = 0;
     while let Some(n) = text[from..].find("</") {
         let at = from + n;
         let tail = &text.as_bytes()[at + 2..];
         if tail.len() >= name.len() && tail[..name.len()].eq_ignore_ascii_case(name.as_bytes()) {
-            return &text[at + tag_end(&text[at..])..];
+            return &text[at + tags.end(&text[at..])..];
         }
         from = at + 2;
     }
@@ -371,5 +384,26 @@ mod tests {
         assert_eq!(html_to_text("a < b <!-- gone --> c"), "a < b  c");
         assert_eq!(html_to_text("<a href=\"unclosed>text"), "text");
         assert_eq!(html_to_text("tail <"), "tail <");
+    }
+
+    #[test]
+    fn unclosed_quotes_are_linear() {
+        for unit in [
+            "<a=\">\"",
+            "<a=\">",
+            "<script></script <a=\">",
+            "<!--",
+            "&#",
+            "</a='>'>",
+        ] {
+            let html = unit.repeat(1_000_000 / unit.len());
+            let start = std::time::Instant::now();
+            html_to_text(&html);
+            assert!(
+                start.elapsed().as_secs_f32() < 2.0,
+                "{unit}: {:?}",
+                start.elapsed()
+            );
+        }
     }
 }

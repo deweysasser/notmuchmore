@@ -1,0 +1,470 @@
+//! Turns the bytes of a mail file into a [`Doc`] ready to store (§5).
+
+use crate::header::{self, Fields};
+use crate::text::{self, Tokenizer};
+use mail_parser::{HeaderForm, MessageParser, MessageRef, PartKind};
+use regex::Regex;
+use std::borrow::Cow;
+use std::io::Read;
+
+/// Limits on hostile input (IDX-5).
+const MAX_DEPTH: usize = 64;
+const MAX_PARTS: usize = 10_000;
+const MAX_HEADER_BYTES: usize = 4 << 20;
+const MAX_UNZIPPED: u64 = 1 << 30;
+
+/// Text columns of the index, in schema order.
+pub const COLUMNS: [&str; 7] = [
+    "body",
+    "from",
+    "to",
+    "subject",
+    "attachment",
+    "mimetype",
+    "header",
+];
+const BODY: usize = 0;
+const FROM: usize = 1;
+const TO: usize = 2;
+const SUBJECT: usize = 3;
+const ATTACHMENT: usize = 4;
+const MIMETYPE: usize = 5;
+const HEADER: usize = 6;
+
+/// Settings that change what is indexed.
+#[derive(Debug, Clone, Default)]
+pub struct IndexConfig {
+    /// `index.header.<Prefix>`: (prefix, header name).
+    pub user_headers: Vec<(String, String)>,
+    /// `index.as_text`: attachment types to index as text.
+    pub as_text: Vec<Regex>,
+}
+
+/// Everything the store needs to know about one file.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Doc {
+    pub mid: String,
+    /// notmuch's name for a message with an over-long ID.
+    pub legacy: Option<String>,
+    /// Referenced IDs, oldest first, without duplicates or the message itself.
+    pub refs: Vec<String>,
+    /// The message this one replies to (THR-7).
+    pub parent: Option<String>,
+    /// Seconds since the epoch; 0 if there is no usable date.
+    pub timestamp: i64,
+    /// Decoded headers.
+    pub from: String,
+    pub subject: String,
+    /// The sender as shown in search results (SRC-6).
+    pub author: String,
+    /// Tokens for each of [`COLUMNS`].
+    pub columns: [String; 7],
+    pub attachment: bool,
+    pub signed: bool,
+    pub encrypted: bool,
+}
+
+fn unzip(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if !raw.starts_with(&[0x1f, 0x8b]) {
+        return Some(Cow::Borrowed(raw));
+    }
+    let mut out = Vec::new();
+    flate2::read::MultiGzDecoder::new(raw)
+        .take(MAX_UNZIPPED)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(Cow::Owned(out))
+}
+
+/// Removes an mbox `From ` line. `None` if the file holds several messages.
+fn strip_mbox(raw: &[u8]) -> Option<&[u8]> {
+    if !raw.starts_with(b"From ") {
+        return Some(raw);
+    }
+    let line_end = |from: usize| {
+        raw[from..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|n| from + n + 1)
+    };
+    let start = line_end(0)?;
+    let mut pos = start;
+    let mut blank = false;
+    while let Some(next) = line_end(pos) {
+        // A real separator is followed by a header, which prose rarely is.
+        if blank
+            && raw[pos..].starts_with(b"From ")
+            && Fields::read(&raw[next..]).is_some_and(|f| f.is_mail())
+        {
+            return None;
+        }
+        blank = raw[pos..next].trim_ascii().is_empty();
+        pos = next;
+    }
+    Some(&raw[start..])
+}
+
+fn decode_text(value: &[u8]) -> String {
+    let parsed = HeaderForm::Text.parse(value);
+    parsed
+        .value()
+        .as_text()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Addresses as (name, address).
+fn addresses(value: &[u8]) -> Vec<(String, String)> {
+    let parsed = HeaderForm::Addresses.parse(value);
+    let owned = |s: Option<&str>| s.unwrap_or_default().trim().to_owned();
+    parsed
+        .value()
+        .as_address()
+        .into_iter()
+        .flat_map(|list| list.mailboxes())
+        .map(|m| (owned(m.name()), owned(m.address())))
+        .collect()
+}
+
+/// Sender name for display. Turns `Doe, Jane` around when the address agrees.
+fn author(name: &str, address: &str) -> String {
+    if name.is_empty() {
+        return address.to_owned();
+    }
+    if let Some((last, first)) = name.split_once(',') {
+        let (first, last) = (first.trim(), last.trim());
+        let swapped = format!("{first} {last}");
+        let squash = |s: &str| s.to_lowercase().replace([' ', '.', '_', '-'], ".");
+        let user = address.split('@').next().unwrap_or_default();
+        if !first.is_empty() && !last.is_empty() && squash(&swapped) == squash(user) {
+            return swapped;
+        }
+    }
+    name.to_owned()
+}
+
+struct Walker<'a> {
+    cfg: &'a IndexConfig,
+    tok: &'a mut Tokenizer,
+    doc: Doc,
+}
+
+impl Walker<'_> {
+    fn add(&mut self, column: usize, text: &str) {
+        let out = &mut self.doc.columns[column];
+        self.tok.gap(out);
+        self.tok.index(text, out);
+    }
+
+    fn message<'m>(&mut self, root: MessageRef<'m>) {
+        let mut stack = vec![root];
+        while let Some(message) = stack.pop() {
+            for part in message.parts() {
+                self.part(part, &mut stack);
+            }
+        }
+    }
+
+    fn part<'m>(&mut self, part: mail_parser::MessagePart<'m>, stack: &mut Vec<MessageRef<'m>>) {
+        let mime = match part.content_type() {
+            Some(ct) => {
+                format!("{}/{}", ct.ctype(), ct.subtype().unwrap_or_default()).to_lowercase()
+            }
+            None => "text/plain".to_owned(),
+        };
+        self.add(MIMETYPE, &mime);
+        self.doc.signed |= mime == "multipart/signed";
+        self.doc.encrypted |= mime == "multipart/encrypted";
+        let attachment = part
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment());
+        if attachment {
+            self.doc.attachment = true;
+            if let Some(name) = part.attachment_name() {
+                self.add(ATTACHMENT, name);
+            }
+            if !self.cfg.as_text.iter().any(|re| re.is_match(&mime)) {
+                return;
+            }
+        }
+        match part.kind() {
+            PartKind::Message(inner) => stack.push(inner),
+            PartKind::Html => {
+                if let Some(html) = part.text() {
+                    self.add(BODY, &text::html_to_text(&html));
+                }
+            }
+            PartKind::Text => {
+                if let Some(t) = part.text() {
+                    self.add(BODY, &t);
+                }
+            }
+            PartKind::Binary | PartKind::InlineBinary if attachment => {
+                self.add(BODY, &String::from_utf8_lossy(&part.decoded()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Parses a file. `None` means it is not mail (IDX-1, IDX-2).
+pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc> {
+    let raw = unzip(file)?;
+    let raw = strip_mbox(&raw)?;
+    let fields = Fields::read(raw).filter(Fields::is_mail)?;
+
+    let mid = fields
+        .first("Message-ID")
+        .and_then(header::parse_message_id)
+        .unwrap_or_else(|| header::file_id(file));
+    let irt = fields.first("In-Reply-To").unwrap_or_default();
+    let mut refs: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let references = fields
+        .first("References")
+        .map(header::parse_references)
+        .unwrap_or_default();
+    let last_ref = references.iter().rev().find(|r| **r != mid).cloned();
+    let irt_ids = header::parse_references(irt);
+    let parent = match irt_ids.first() {
+        Some(id) if header::is_single_id(irt) && *id != mid => Some(id.clone()),
+        _ => last_ref.or_else(|| irt_ids.iter().find(|r| **r != mid).cloned()),
+    };
+    for id in references.into_iter().chain(irt_ids) {
+        if id != mid && seen.insert(id.clone()) {
+            refs.push(id);
+        }
+    }
+
+    let from = fields.first("From").unwrap_or_default();
+    let subject = decode_text(fields.first("Subject").unwrap_or_default());
+    let date = fields.first("Date").map(|v| HeaderForm::Date.parse(v));
+    let mut w = Walker {
+        cfg,
+        tok,
+        doc: Doc {
+            legacy: header::legacy_id(&mid),
+            mid,
+            refs,
+            parent,
+            timestamp: date
+                .and_then(|d| d.value().as_datetime())
+                .map_or(0, |d| d.to_timestamp()),
+            from: decode_text(from),
+            subject,
+            ..Doc::default()
+        },
+    };
+
+    let senders = addresses(from);
+    w.doc.author = senders
+        .first()
+        .map_or_else(|| w.doc.from.clone(), |(n, a)| author(n, a));
+    for (name, address) in &senders {
+        w.add(FROM, &format!("{name} {address}"));
+    }
+    for field in ["To", "Cc", "Bcc"] {
+        for value in fields.all(field) {
+            for (name, address) in addresses(value) {
+                w.add(TO, &format!("{name} {address}"));
+            }
+        }
+    }
+    let subject = w.doc.subject.clone();
+    w.add(SUBJECT, &subject);
+    for (prefix, name) in &cfg.user_headers {
+        for value in fields.all(name) {
+            let out = &mut w.doc.columns[HEADER];
+            w.tok.gap(out);
+            w.tok.index_named(&decode_text(value), prefix, out);
+        }
+    }
+
+    let parser = MessageParser::new()
+        .max_depth(MAX_DEPTH)
+        .max_parts(MAX_PARTS)
+        .max_header_size(MAX_HEADER_BYTES);
+    if let Some(message) = parser.parse(raw) {
+        w.message(message.root());
+    }
+    Some(w.doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn try_doc(raw: &[u8]) -> Option<Doc> {
+        parse(raw, &IndexConfig::default(), &mut Tokenizer::new())
+    }
+    fn doc(raw: &str) -> Doc {
+        try_doc(raw.as_bytes()).expect("mail")
+    }
+    /// Unstemmed words of a column.
+    fn col(d: &Doc, c: usize) -> String {
+        d.columns[c]
+            .split('\x1f')
+            .filter(|t| !t.is_empty() && !t.starts_with('\x1e'))
+            .map(|t| if t == "\x1d" { "|" } else { t })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    fn body(headers: &str, body: &str) -> String {
+        col(&doc(&format!("From: a@x\n{headers}\n\n{body}")), BODY)
+    }
+
+    #[test]
+    fn headers_and_identity() {
+        let d = doc(
+            "From: =?utf-8?q?Caf=C3=A9?= <a@x>\nTo: B <b@x>, c@x\nCc: D <d@x>\nSubject: =?utf-8?q?na=C3=AFve?=\n plan\nMessage-ID: <m@x>\nMessage-ID: <second@x>\nIn-Reply-To: <r2@x>\nReferences: <r1@x> <r1@x> <m@x>\nDate: Tue, 01 Dec 2026 10:00:00 +0100\n\nhi",
+        );
+        assert_eq!((d.mid.as_str(), d.timestamp), ("m@x", 1_796_115_600));
+        assert_eq!(d.refs, ["r1@x", "r2@x"]);
+        assert_eq!(d.parent.as_deref(), Some("r2@x"));
+        assert_eq!(
+            (d.subject.as_str(), d.author.as_str()),
+            ("naïve plan", "Café")
+        );
+        assert_eq!(col(&d, TO), "b b x | c x | d d x");
+        assert_eq!(d.legacy, None);
+    }
+
+    #[test]
+    fn missing_values() {
+        let d = doc("From: a@x\nDate: nonsense\n\nhi");
+        assert_eq!((d.timestamp, d.parent, d.refs.len()), (0, None, 0));
+        assert_eq!(d.mid, header::file_id(b"From: a@x\nDate: nonsense\n\nhi"));
+    }
+
+    #[test]
+    fn parent_choice() {
+        let p = |h: &str| doc(&format!("From: a@x\nMessage-ID: <m@x>\n{h}\n\n")).parent;
+        assert_eq!(
+            p("In-Reply-To: Your mail <b@x>\nReferences: <c@x> <d@x>").as_deref(),
+            Some("d@x")
+        );
+        assert_eq!(p("In-Reply-To: Your mail <b@x>").as_deref(), Some("b@x"));
+        assert_eq!(p("In-Reply-To: <m@x>\nReferences: <m@x>"), None);
+    }
+
+    #[test]
+    fn not_mail() {
+        for raw in [
+            "",
+            "just text\n",
+            "Foo: bar\n\nx",
+            "From x@y Tue Dec  1 10:00:00 2026\n",
+        ] {
+            assert_eq!(try_doc(raw.as_bytes()), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn mbox() {
+        let one = "From x@y Tue Dec  1 10:00:00 2026\nFrom: x@y\nSubject: s\n\nhello\n\nFrom here on: prose\n";
+        assert_eq!(col(&doc(one), BODY), "hello from here on prose");
+        let two = format!("{one}\nFrom x@y Tue Dec  1 10:00:00 2026\nFrom: x@y\n\nbye\n");
+        assert_eq!(try_doc(two.as_bytes()), None);
+    }
+
+    #[test]
+    fn gzip() {
+        use std::io::Write;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(b"From: a@x\n\nzipped").unwrap();
+        let z = z.finish().unwrap();
+        assert_eq!(col(&try_doc(&z).unwrap(), BODY), "zipped");
+        assert_eq!(try_doc(&z[..z.len() / 2]), None);
+    }
+
+    #[test]
+    fn body_parts() {
+        assert_eq!(body("Subject: s", "> quoted\n-- \nsig"), "quoted sig");
+        assert_eq!(
+            body("Content-Type: text/html", "<b class=\"no\">yes</b>"),
+            "yes"
+        );
+        assert_eq!(body("Content-Type: application/pdf", "nope"), "");
+        assert_eq!(
+            body(
+                "Content-Type: text/plain; charset=iso-8859-1\nContent-Transfer-Encoding: quoted-printable",
+                "caf=E9 =93q=94"
+            ),
+            "café q"
+        );
+        assert_eq!(
+            body("Content-Type: text/plain; charset=bogus", "still here"),
+            "still here"
+        );
+    }
+
+    #[test]
+    fn multipart_table() {
+        let d = doc(
+            "From: a@x\nSubject: s\nContent-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/plain\n\nplain\n--B\nContent-Type: text/plain\nContent-Disposition: attachment; filename=\"n-1.txt\"\n\nhidden\n--B\nContent-Type: text/plain\nContent-Disposition: inline; filename=\"inl.txt\"\n\nshown\n--B\nContent-Type: message/rfc822\n\nFrom: i@x\nSubject: innersubj\n\ninner\n--B--\n",
+        );
+        assert_eq!(col(&d, BODY), "plain | shown | inner");
+        assert_eq!(col(&d, ATTACHMENT), "n 1 txt");
+        assert!(d.attachment && !d.signed && !d.encrypted);
+        assert!(col(&d, MIMETYPE).contains("message rfc822"));
+        assert_eq!(col(&d, SUBJECT), "s");
+        let s = doc(
+            "From: a@x\nContent-Type: multipart/signed; boundary=B\n\n--B\n\ntext\n--B\nContent-Type: application/pgp-signature\n\nSIG\n--B--\n",
+        );
+        assert_eq!((col(&s, BODY).as_str(), s.signed), ("text", true));
+        assert!(
+            doc("From: a@x\nContent-Type: multipart/encrypted; boundary=B\n\n--B--\n").encrypted
+        );
+    }
+
+    #[test]
+    fn attachment_as_text_and_user_header() {
+        let cfg = IndexConfig {
+            user_headers: vec![("List".into(), "List-Id".into())],
+            as_text: vec![Regex::new("^application/x-diff$").unwrap()],
+        };
+        let raw = b"From: a@x\nList-Id: Dev <dev.x>\nContent-Type: application/x-diff\nContent-Disposition: attachment; filename=p\n\npatchy";
+        let d = parse(raw, &cfg, &mut Tokenizer::new()).unwrap();
+        assert_eq!(col(&d, BODY), "patchy");
+        assert!(d.columns[HEADER].contains("\x1eList:dev\x1f"));
+    }
+
+    #[test]
+    fn authors() {
+        for (n, a, want) in [
+            ("Doe, Jane", "jane.doe@x.com", "Jane Doe"),
+            ("Doe, Jane", "jdoe@x.com", "Doe, Jane"),
+            ("", "q@x", "q@x"),
+        ] {
+            assert_eq!(author(n, a), want);
+        }
+        assert_eq!(doc("From: q@x (Name)\n\n").author, "Name");
+    }
+
+    #[test]
+    fn hostile_input_is_bounded() {
+        let mut raw = String::from("From: a@x\n");
+        for i in 0..10_000 {
+            raw += &format!("Content-Type: multipart/mixed; boundary=b{i}\n\n--b{i}\n");
+        }
+        raw += "\ndeep";
+        let t = std::time::Instant::now();
+        doc(&raw);
+        doc(&format!(
+            "From: a@x\nSubject: {}\nReferences: {}\n\n",
+            "(".repeat(100_000),
+            "(".repeat(100_000)
+        ));
+        doc(&format!(
+            "From: a@x\nContent-Type: text/html\n\n{}",
+            "<a \"".repeat(50_000)
+        ));
+        doc(&format!(
+            "From: a@x\nContent-Type: text/html\n\n{}",
+            "<script>x</".repeat(50_000)
+        ));
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        doc("From: a@x\nContent-Type: multipart/mixed\nContent-Transfer-Encoding: base64\n\n!!!");
+    }
+}
