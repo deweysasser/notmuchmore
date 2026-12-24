@@ -233,3 +233,22 @@ fn printed_ids_are_raw_and_find_their_message() {
         assert_eq!(h.count(&format!("tag:b{i}")), 1, "{term}");
     }
 }
+
+#[test]
+fn batch_keeps_a_form_feed_that_ends_an_id() {
+    let h = Home::new(0);
+    let cur = h.path().join("mail/f0/cur");
+    std::fs::create_dir_all(&cur).unwrap();
+    for (name, id) in [("a", "v@x"), ("b", "v@x\u{c}")] {
+        let text = format!("From: a@x\nSubject: {name}\nMessage-ID: <{id}>\n\nhi\n");
+        std::fs::write(cur.join(format!("{name}:2,S")), text).unwrap();
+    }
+    h.run(&["new"]);
+    assert_eq!(h.count("*"), 2);
+    let input = "+t -- id:v@x\u{c}\n";
+    assert_eq!(feed(&h, &["tag", "--batch"], input).0, Some(0));
+    assert_eq!(
+        h.run(&["search", "--output=messages", "tag:t"]),
+        "id:v@x\u{c}\n"
+    );
+}

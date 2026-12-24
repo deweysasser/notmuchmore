@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::maildir;
-use crate::query::Node;
+use crate::query::{BLANK, Node};
 use crate::store::{MessageId, Store, Tag, Tx, tags_of};
 use crossbeam_channel::Receiver;
 use std::collections::BTreeSet;
@@ -100,7 +100,9 @@ pub struct Line<'a> {
 
 /// Parses `+tag|-tag … [--] query`. `None` for blank lines and comments.
 pub fn parse_line(line: &[u8]) -> Result<Option<Line<'_>>> {
-    let line = line.trim_ascii_end();
+    // Not every ASCII blank: an ID can end in a form feed (QRY-17).
+    let end = line.iter().rposition(|b| !BLANK.contains(&char::from(*b)));
+    let line = &line[..end.map_or(0, |n| n + 1)];
     if line.trim_ascii().is_empty() || line.trim_ascii_start().starts_with(b"#") {
         return Ok(None);
     }

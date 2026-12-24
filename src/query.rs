@@ -487,15 +487,17 @@ pub struct Query {
     pub warnings: Vec<String>,
 }
 
+/// What separates words around a lone ID. Other ASCII blanks, such as a form
+/// feed, are read as part of the ID. A few IDs do contain spaces; as raw text
+/// those cannot be told from a longer query.
+pub const BLANK: [char; 4] = [' ', '\t', '\r', '\n'];
+
 /// The ID in a query that is only `id:` and an unquoted ID (QRY-17). People pass
 /// such lines from `search` to `tag`, and the sender chose the ID, so nothing in
 /// it may act as query syntax.
 fn lone_id(text: &str) -> Option<&str> {
-    // Just what the indexer removes from IDs. Any other blank, such as a form
-    // feed, can be part of one.
-    let blank = [' ', '\t', '\r', '\n'];
-    let id = text.trim_matches(blank).strip_prefix("id:")?;
-    if id.is_empty() || id.contains(blank) {
+    let id = text.trim_matches(BLANK).strip_prefix("id:")?;
+    if id.is_empty() || id.contains(BLANK) {
         return None;
     }
     let is_quoted = id
