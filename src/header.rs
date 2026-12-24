@@ -8,6 +8,9 @@ use sha1::{Digest, Sha1};
 
 /// notmuch replaces longer IDs with a hash (DAT-8).
 const NOTMUCH_MAX_ID: usize = 189;
+/// Limits on hostile input (IDX-5).
+pub const MAX_HEADER_BYTES: usize = 1 << 20;
+pub const MAX_REFERENCES: usize = 10_000;
 
 /// The fields of one header block, unparsed.
 pub struct Fields<'a> {
@@ -23,8 +26,10 @@ fn field(line: &[u8]) -> Option<(&[u8], usize)> {
 
 impl<'a> Fields<'a> {
     /// Reads fields up to the first blank line. Returns `None` if the first
-    /// line is not a field. Later lines that are not fields are skipped.
+    /// line is not a field. Later lines that are not fields are skipped, and
+    /// so is everything past [`MAX_HEADER_BYTES`].
     pub fn read(raw: &'a [u8]) -> Option<Self> {
+        let raw = &raw[..raw.len().min(MAX_HEADER_BYTES)];
         let mut fields: Vec<(&[u8], &[u8])> = Vec::new();
         let mut pos = 0;
         let mut open: Option<(&[u8], usize)> = None;
@@ -141,13 +146,14 @@ pub fn parse_message_id(value: &[u8]) -> Option<String> {
 }
 
 /// The IDs in a References or In-Reply-To field. Only bracketed IDs count.
+/// Keeps the last [`MAX_REFERENCES`], since those are the closest ancestors.
 pub fn parse_references(value: &[u8]) -> Vec<String> {
     let mut ids = Vec::new();
     let mut rest = value;
     loop {
         rest = skip_comments(rest);
         match rest.first() {
-            None => return ids,
+            None => return ids.split_off(ids.len().saturating_sub(MAX_REFERENCES)),
             Some(b'<') => {
                 let end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
                 let id = without_space(&rest[1..end]);

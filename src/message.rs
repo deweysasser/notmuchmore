@@ -10,8 +10,7 @@ use std::io::Read;
 /// Limits on hostile input (IDX-5).
 const MAX_DEPTH: usize = 64;
 const MAX_PARTS: usize = 10_000;
-const MAX_HEADER_BYTES: usize = 4 << 20;
-const MAX_UNZIPPED: u64 = 1 << 30;
+const MAX_UNZIPPED: u64 = 256 << 20;
 
 /// Text columns of the index, in schema order.
 pub const COLUMNS: [&str; 7] = [
@@ -88,17 +87,26 @@ fn strip_mbox(raw: &[u8]) -> Option<&[u8]> {
             .map(|n| from + n + 1)
     };
     let start = line_end(0)?;
+    let blank_line = |line: &[u8]| line.trim_ascii().is_empty();
     let mut pos = start;
-    let mut blank = false;
+    let mut after_blank = false;
     while let Some(next) = line_end(pos) {
-        // A real separator is followed by a header, which prose rarely is.
-        if blank
-            && raw[pos..].starts_with(b"From ")
-            && Fields::read(&raw[next..]).is_some_and(|f| f.is_mail())
-        {
-            return None;
+        if after_blank && raw[pos..].starts_with(b"From ") {
+            // A real separator is followed by a header, which prose rarely
+            // is. Look only as far as the next blank line, and carry on from
+            // there, so that no text is read twice.
+            let mut end = next;
+            while let Some(n) = line_end(end).filter(|&n| !blank_line(&raw[end..n])) {
+                end = n;
+            }
+            if Fields::read(&raw[next..end]).is_some_and(|f| f.is_mail()) {
+                return None;
+            }
+            after_blank = false;
+            pos = end;
+            continue;
         }
-        blank = raw[pos..next].trim_ascii().is_empty();
+        after_blank = blank_line(&raw[pos..next]);
         pos = next;
     }
     Some(&raw[start..])
@@ -284,7 +292,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
     let parser = MessageParser::new()
         .max_depth(MAX_DEPTH)
         .max_parts(MAX_PARTS)
-        .max_header_size(MAX_HEADER_BYTES);
+        .max_header_size(header::MAX_HEADER_BYTES);
     if let Some(message) = parser.parse(raw) {
         w.message(message.root());
     }
@@ -466,5 +474,31 @@ mod tests {
         ));
         assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
         doc("From: a@x\nContent-Type: multipart/mixed\nContent-Transfer-Encoding: base64\n\n!!!");
+    }
+
+    #[test]
+    fn mbox_scan_is_linear() {
+        let raw = format!(
+            "From x\nSubject: s\n\n{}",
+            " \nFrom x\nA: b\n".repeat(60_000)
+        );
+        let start = std::time::Instant::now();
+        assert!(try_doc(raw.as_bytes()).is_some());
+        assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn header_block_is_bounded() {
+        let ids: String = (0..300_000).map(|i| format!("<{i}@x>\n ")).collect();
+        let d = doc(&format!(
+            "From: a@x\nIn-Reply-To: <p@x>\nReferences: {ids}\nSubject: late\n\nhi"
+        ));
+        assert!(
+            d.refs.len() <= header::MAX_REFERENCES + 1,
+            "{}",
+            d.refs.len()
+        );
+        assert_eq!(d.parent.as_deref(), Some("p@x"));
+        assert_eq!(col(&d, BODY), "hi");
     }
 }
