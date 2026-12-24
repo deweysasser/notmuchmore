@@ -238,6 +238,8 @@ The logical schema is engine-independent. **[R, derived from D/O]**
 
 - **DAT-5** Strip `<` and `>`. IDs without brackets are accepted. Whitespace
   inside the ID is removed (`<sp ace@x>` → `space@x`). **[O]**
+  Exact handling of malformed values is a table in the M1 plan, Task 2. Only IDs
+  in brackets count in `References` and `In-Reply-To`. **[O]**
 - **DAT-11** If a file has several Message-ID headers, use the first. **[O, 2 of 2
   corpus files]** The `mail-parser` crate uses the last, and also differs on
   malformed IDs: 8 to 11 of 194,562 corpus messages got a different ID. Extract
@@ -289,7 +291,8 @@ these messages. **[R]**
 
 - **IDX-1** Files that do not parse as mail are skipped with
   `Note: Ignoring non-mail file: <path>`, and are not an error. An empty file is
-  not mail. **[O]**
+  not mail. The first line must be a header, and at least one of From, To and
+  Subject must be non-empty. **[O]**
 - **IDX-2** An mbox holding exactly one message is accepted; the `From ` line is
   not indexed. An mbox with more than one is rejected as non-mail. **[D/O]**
 - **IDX-3** Gzip-compressed messages are indexed and shown transparently,
@@ -974,6 +977,7 @@ lines and `#` lines are skipped.
 - **DMP-2** The message ID after `--` uses query quoting, not `%`: quote it if it
   has whitespace or `)` or starts with `"`, and double inner quotes. **[D]**
   Observed: `q"u)ote@x` → `id:"q""u)ote@x"`. **[O]**
+- **DMP-8** Messages are written in order of message ID. **[O]**
 - **DMP-3** Messages without tags are included, with a leading space. **[O]**
 - **DMP-4** Dump from one consistent snapshot. notmuch takes the write lock
   **[D]**; a read snapshot is also fine **[R]**.
