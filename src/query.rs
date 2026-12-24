@@ -487,11 +487,32 @@ pub struct Query {
     pub warnings: Vec<String>,
 }
 
+/// The ID in a query that is only `id:` and an unquoted ID (QRY-17). People pass
+/// such lines from `search` to `tag`, and the sender chose the ID, so nothing in
+/// it may act as query syntax.
+fn lone_id(text: &str) -> Option<&str> {
+    let id = text.trim_ascii().strip_prefix("id:")?;
+    if id.is_empty() || id.contains(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let is_quoted = id
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .is_some_and(|v| !v.replace("\"\"", "").contains('"'));
+    (!is_quoted).then_some(id)
+}
+
 /// Parses a query. `headers` are the user-defined prefixes.
 pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
     if matches!(text.trim(), "" | "*") {
         return Ok(Query {
             node: Node::All,
+            warnings: Vec::new(),
+        });
+    }
+    if let Some(id) = lone_id(text) {
+        return Ok(Query {
+            node: Node::Ids(vec![id.to_owned()]),
             warnings: Vec::new(),
         });
     }
@@ -899,6 +920,38 @@ mod tests {
         assert!(parse(&"(".repeat(100_000), &[]).is_err());
         assert!(parse(&"not ".repeat(100_000), &[]).is_err());
         assert!(parse(&"- ".repeat(1000), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_lone_id_is_literal() {
+        let ids = |q: &str| match parse(q, &[]).unwrap().node {
+            Node::Ids(v) => v,
+            n => panic!("{q}: {n:?}"),
+        };
+        for id in [
+            "a)b@x",
+            "a(b@x",
+            "a\"b@x",
+            "\"lead@x",
+            "\"",
+            "(a)",
+            "zz)OR(tag:inbox",
+            "zz)OR(*",
+            "\"zz\"OR(tag:inbox)",
+            "\"zz\"\"OR(tag:inbox)",
+            "zz)\u{a0}or\u{a0}(tag:inbox",
+            "/a/",
+        ] {
+            assert_eq!(ids(&format!("id:{id}")), [id]);
+            assert_eq!(ids(&format!(" id:{id}\n")), [id]);
+        }
+        // Quoted terms, and IDs inside a larger query, are read as before.
+        assert_eq!(ids("id:\"a\"\"b)c@x\""), ["a\"b)c@x"]);
+        assert_eq!(ids("(id:a@x)"), ["a@x"]);
+        assert_eq!(
+            parse("(id:a@x or tag:b)", &[]).unwrap().node,
+            Node::Or(vec![Node::Ids(vec!["a@x".into()]), Node::Tag("b".into())])
+        );
     }
 
     #[test]

@@ -280,7 +280,7 @@ def synthetic(d):
         for q in ("*", "tag:inbox", "from:bob", "id:a1@x"):
             d.check(["search", o, "--", q])
     for args in (["--output=tags", "*"], ["--output=files", "id:a1@x"], ["--output=files", "--duplicate=2", "*"],
-                 ["--output=messages", "--duplicate=2", "*"], ["--output=messages", "--format=json", "id:a1@x id:a2@x"],
+                 ["--output=messages", "*"], ["--output=messages", "--format=text0", "*"], ["--output=messages", "--duplicate=2", "*"], ["--output=messages", "--format=json", "id:a1@x id:a2@x"],
                  ["--output=messages", "--format=text0", "id:a1@x"], ["--output=messages", "--format=json", "id:none"],
                  ["--format=json", "id:none"], ["--format=sexp", "id:none"], ["--format=sexp", "id:a1@x"], ["--format=text0", "*"],
                  ["--output=tags", "--format=json", "*"], ["--output=tags", "--format=sexp", "*"],

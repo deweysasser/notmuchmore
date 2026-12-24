@@ -435,12 +435,12 @@ impl<'a> Items<'a> {
         }
         .map_err(write_error)
     }
-    /// A message ID. As text it is a query term, quoted if need be, because
-    /// people pass these lines to `tag`, and the sender chose the ID.
+    /// A message ID. As text it is printed raw after `id:`, as notmuch does; a
+    /// query of only that line finds the message (QRY-17).
     fn id(&mut self, mid: &str) -> Result<()> {
         match self.style {
             Style::Structured(_) => self.item("", mid.as_bytes()),
-            _ => self.item("", query::id_term(mid).as_bytes()),
+            _ => self.item("id:", mid.as_bytes()),
         }
     }
     fn finish(self) -> Result<()> {

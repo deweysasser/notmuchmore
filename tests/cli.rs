@@ -188,3 +188,41 @@ fn file_names_that_are_not_text() {
         .unwrap();
     assert!(out.stdout.ends_with(b"/mail/in/\xff\xfe\0"), "{out:?}");
 }
+
+#[test]
+fn printed_ids_are_raw_and_find_their_message() {
+    let h = Home::new(1);
+    let ids = ["a)b@x", "a(b@x", "a\"b@x", "\"lead@x", "zz)OR(tag:inbox"];
+    for (i, id) in ids.iter().enumerate() {
+        let text = format!("From: a@x\nSubject: s\nMessage-ID: <{id}>\n\nhi\n");
+        std::fs::write(h.path().join(format!("mail/f0/cur/odd{i}:2,S")), text).unwrap();
+    }
+    h.run(&["new"]);
+    let mut want: Vec<String> = ids.iter().map(|id| format!("id:{id}")).collect();
+    want.push("id:0@x".into());
+    want.sort();
+    for (format, end) in [("text", '\n'), ("text0", '\0')] {
+        let out = h.run(&[
+            "search",
+            "--output=messages",
+            &format!("--format={format}"),
+            "*",
+        ]);
+        let mut got: Vec<&str> = out.split_terminator(end).collect();
+        got.sort();
+        assert_eq!(got, want);
+    }
+    for (i, term) in want.iter().enumerate() {
+        assert_eq!(
+            h.run(&["search", "--output=messages", term]),
+            format!("{term}\n")
+        );
+        h.run(&["tag", &format!("+t{i}"), "--", term]);
+        assert_eq!(h.count(&format!("tag:t{i}")), 1, "{term}");
+        assert_eq!(
+            feed(&h, &["tag", "--batch"], &format!("+b{i} -- {term}\n")).0,
+            Some(0)
+        );
+        assert_eq!(h.count(&format!("tag:b{i}")), 1, "{term}");
+    }
+}
