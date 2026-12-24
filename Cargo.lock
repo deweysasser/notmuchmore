@@ -393,6 +393,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "rust-stemmers",
+ "rustix",
  "sha1",
  "signal-hook",
  "tempfile",

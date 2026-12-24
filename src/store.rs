@@ -8,7 +8,7 @@ use rusqlite::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -141,7 +141,16 @@ impl Store {
                 .create(dir)
                 .at(dir)?;
         }
-        let mut store = Self::connect(dir, OpenFlags::SQLITE_OPEN_CREATE)?;
+        // The index holds the text of private mail. SQLite gives its other
+        // files the mode of this one.
+        let path = dir.join(FILE_NAME);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)
+            .at(&path)?;
+        let mut store = Self::connect(dir)?;
         let _guard = store.lock.acquire()?;
         let known: bool = store.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'meta')",
@@ -183,13 +192,13 @@ impl Store {
                 dir.display()
             )));
         }
-        let store = Self::connect(dir, OpenFlags::empty())?;
+        let store = Self::connect(dir)?;
         store.check_version()?;
         Ok(store)
     }
 
-    fn connect(dir: &Path, extra: OpenFlags) -> Result<Self> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | extra;
+    fn connect(dir: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(dir.join(FILE_NAME), flags)?;
         conn.busy_timeout(Duration::from_secs(30))?;
         fts5_pretok::register(&conn)?;
@@ -907,5 +916,26 @@ pub(crate) mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn index_is_private_in_a_shared_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        // notmuch creates .notmuch with mode 0755, and we may share it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = Store::create(dir.path()).unwrap();
+        add(&mut s, "1", &doc("a", &[], "secret"));
+        let mut seen = 0;
+        for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            assert_eq!(
+                f.metadata().unwrap().permissions().mode() & 0o077,
+                0,
+                "{:?}",
+                f.file_name()
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 5, "database, WAL, shared memory and two locks");
     }
 }
