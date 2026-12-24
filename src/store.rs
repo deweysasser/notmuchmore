@@ -290,7 +290,7 @@ impl Store {
 
     /// (UUID, revision).
     pub fn revision(&self) -> Result<(String, i64)> {
-        self.read(|c| Ok((meta(c, "uuid")?, meta(c, "revision")?)))
+        self.read(revision)
     }
 
     /// The `new.ignore` setting that directory records were made with.
@@ -312,6 +312,11 @@ impl Store {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+}
+
+/// (UUID, revision).
+pub fn revision(c: &Connection) -> Result<(String, i64)> {
+    Ok((meta(c, "uuid")?, meta(c, "revision")?))
 }
 
 fn meta<T: rusqlite::types::FromSql>(c: &Connection, key: &str) -> Result<T> {

@@ -10,7 +10,9 @@ use sha1::{Digest, Sha1};
 const NOTMUCH_MAX_ID: usize = 189;
 /// Limits on hostile input (IDX-5).
 pub const MAX_HEADER_BYTES: usize = 1 << 20;
-pub const MAX_REFERENCES: usize = 10_000;
+/// One message can join this many threads. Real threads that are longer hold
+/// together, because each message repeats most of its parent's references.
+pub const MAX_REFERENCES: usize = 100;
 
 /// The fields of one header block, unparsed.
 pub struct Fields<'a> {
@@ -161,7 +163,8 @@ pub fn parse_message_id(value: &[u8]) -> Option<String> {
 }
 
 /// The IDs in a References or In-Reply-To field. Only bracketed IDs count.
-/// Keeps the last [`MAX_REFERENCES`], since those are the closest ancestors.
+/// Of more than [`MAX_REFERENCES`], keeps the first, which is the thread's
+/// root, and the last, which are the closest ancestors.
 pub fn parse_references(value: &[u8]) -> Vec<String> {
     let line = unfold(value);
     let mut rest = Some(line.trim_ascii());
@@ -171,7 +174,10 @@ pub fn parse_references(value: &[u8]) -> Vec<String> {
         ids.extend(id);
         rest = after;
     }
-    ids.split_off(ids.len().saturating_sub(MAX_REFERENCES))
+    if ids.len() > MAX_REFERENCES {
+        ids.drain(1..ids.len() - (MAX_REFERENCES - 1));
+    }
+    ids
 }
 
 /// Whether an In-Reply-To value is exactly one well-formed `<id>` (THR-7).
@@ -334,5 +340,17 @@ mod tests {
             "a"
         );
         assert_eq!(f.first("Subject"), Some(&b" "[..]));
+    }
+
+    #[test]
+    fn references_are_limited() {
+        let all: Vec<String> = (0..5000).map(|i| format!("<{i}@x>")).collect();
+        let ids = parse_references(all.join(" ").as_bytes());
+        // The thread's root, and the closest ancestors.
+        assert_eq!(ids.len(), 100);
+        assert_eq!(
+            (ids[0].as_str(), ids[1].as_str(), ids[99].as_str()),
+            ("0@x", "4901@x", "4999@x")
+        );
     }
 }

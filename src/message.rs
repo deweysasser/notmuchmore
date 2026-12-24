@@ -114,10 +114,22 @@ fn strip_mbox(raw: &[u8]) -> Option<&[u8]> {
     Some(&raw[start..])
 }
 
+/// A header as UTF-8. Some programs write others without saying so, and then
+/// Windows-1252 is the best guess.
+fn as_utf8(value: &[u8]) -> Cow<'_, [u8]> {
+    match std::str::from_utf8(value) {
+        Ok(_) => Cow::Borrowed(value),
+        Err(_) => {
+            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(value);
+            Cow::Owned(text.into_owned().into_bytes())
+        }
+    }
+}
+
 fn decode_text(value: &[u8]) -> String {
     // Unfolding removes only the line break (RFC 5322); mail-parser would also
     // drop the blanks after it.
-    let line: Vec<u8> = value
+    let line: Vec<u8> = as_utf8(value)
         .iter()
         .copied()
         .filter(|b| !matches!(b, b'\r' | b'\n'))
@@ -133,7 +145,8 @@ fn decode_text(value: &[u8]) -> String {
 
 /// Addresses as (name, address).
 fn addresses(value: &[u8]) -> Vec<(String, String)> {
-    let parsed = HeaderForm::Addresses.parse(value);
+    let value = as_utf8(value);
+    let parsed = HeaderForm::Addresses.parse(&value);
     let owned = |s: Option<&str>| s.unwrap_or_default().trim().to_owned();
     let mut out: Vec<(String, String)> = Vec::new();
     for m in parsed
@@ -275,7 +288,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
 
     let from = fields.first("From").unwrap_or_default();
     let subject = decode_text(fields.first("Subject").unwrap_or_default());
-    let date = fields.first("Date").map(|v| HeaderForm::Date.parse(v));
+    let date = fields.first("Date").map(String::from_utf8_lossy);
     let mut w = Walker {
         cfg,
         tok,
@@ -285,9 +298,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
             hash: header::file_hash(file),
             refs,
             parent,
-            timestamp: date
-                .and_then(|d| d.value().as_datetime())
-                .map_or(0, |d| d.to_timestamp()),
+            timestamp: date.and_then(|d| crate::date::parse(&d)).unwrap_or(0),
             from: decode_text(from),
             subject,
             ..Doc::default()
@@ -617,5 +628,71 @@ mod tests {
             "Disposition: attachment; filename=inner.pdf",
             "Disposition: inline"
         )));
+    }
+
+    #[test]
+    fn dates_as_people_write_them() {
+        let date = |d: &str| doc(&format!("From: a@x\nDate: {d}\n\nx")).timestamp;
+        const T: i64 = 1_796_119_200; // 2026-12-01 10:00:00 UTC
+        for d in [
+            "Tue, 01 Dec 2026 10:00:00 +0000",
+            "Tue, 01 Dec 2026 11:00:00 +0100",
+            "Tue, 1 Dec 2026 10:00 GMT",
+            "Tue, 01 Dec 2026 05:00:00 EST",
+            "Tue, 01 Dec 2026 10:00:00 +0000 (UTC)",
+            "Tue, 01 Dec 2026 10:00:00",
+            "Tue Dec  1 10:00:00 2026",
+            "Tue Dec  1 10:00:00 UTC 2026",
+            "Tue Dec  1 11:00:00 2026 +0100",
+            "01 December 2026 10:00:00",
+            "Tuesday, 01-Dec-2026 10:00:00 GMT",
+            "01-Dec-26 10:00:00 +0000",
+            "2026-12-01 10:00:00",
+            "2026-12-01T10:00:00Z",
+            "2026-12-01T12:00:00+02:00",
+            "12/01/2026 10:00",
+            "Dec 1, 2026 10:00:00 AM",
+        ] {
+            assert_eq!(date(d), T, "{d}");
+        }
+        assert_eq!(date("Dec 1, 2026 10:00:00 PM"), T + 43_200);
+        for d in [
+            "",
+            "nonsense",
+            "32 Dec 2026 10:00:00 +0000",
+            "1 Dec 2026 25:00:00 +0000",
+            "31 Feb 2026 10:00:00",
+        ] {
+            assert_eq!(date(d), 0, "{d}");
+        }
+    }
+
+    #[test]
+    fn asian_charsets() {
+        for (charset, bytes, want) in [
+            ("gb2312", &b"\xd6\xd0\xce\xc4"[..], "中文"),
+            ("gb18030", b"\xd6\xd0\xce\xc4", "中文"),
+            ("big5", b"\xa4\xa4\xa4\xe5", "中文"),
+            ("euc-kr", b"\xc7\xd1\xb1\xb9", "한국"),
+            ("shift_jis", b"\x93\xfa\x96\x7b", "日本"),
+            ("euc-jp", b"\xc6\xfc\xcb\xdc", "日本"),
+            ("iso-2022-jp", b"\x1b$BF|K\\\x1b(B", "日本"),
+        ] {
+            let head = format!("From: a@x\nContent-Type: text/plain; charset={charset}\n\n");
+            let d = try_doc(&[head.as_bytes(), bytes].concat()).unwrap();
+            assert_eq!(col(&d, BODY), want, "{charset}");
+        }
+        assert_eq!(doc("Subject: =?gb2312?B?1tDOxNfW?=\n\n").subject, "中文字");
+    }
+
+    #[test]
+    fn unencoded_headers() {
+        let d = try_doc(b"From: Ren\xe9 <r@x>\nSubject: raw caf\xe9 subj\n\nx").unwrap();
+        assert_eq!(
+            (d.subject.as_str(), d.author.as_str()),
+            ("raw café subj", "René")
+        );
+        assert_eq!(col(&d, FROM), "rené r x");
+        assert_eq!(doc("Subject: utf café\n\n").subject, "utf café");
     }
 }

@@ -6,6 +6,7 @@
 
 use rust_stemmers::{Algorithm, Stemmer};
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use unicode_normalization::char::is_combining_mark;
 
 /// Longest word indexed, in bytes. Longer runs are encoded data, not words.
@@ -17,7 +18,7 @@ const GAP: &str = "\x1d\x1f";
 /// Bound on the stem cache; words in mail are heavily skewed, so clearing is rare.
 const MAX_CACHED_STEMS: usize = 200_000;
 
-fn is_word_char(c: char) -> bool {
+pub fn is_word_char(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphanumeric() || c == '_'
     } else {
@@ -26,8 +27,7 @@ fn is_word_char(c: char) -> bool {
 }
 
 fn split(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c| !is_word_char(c))
-        .filter(|w| !w.is_empty() && w.len() <= MAX_WORD)
+    text.split(|c| !is_word_char(c)).filter(|w| !w.is_empty())
 }
 
 fn lower_into(word: &str, out: &mut String) {
@@ -49,9 +49,13 @@ pub struct Word {
     pub capitalized: bool,
 }
 
-/// Splits query text by the same rules as the index.
-pub fn words(text: &str) -> Vec<Word> {
-    split(text)
+/// Splits query text by the same rules as the index. `None` if there is a
+/// word that is too long to be in it, since the rest alone would match more.
+pub fn words(text: &str) -> Option<Vec<Word>> {
+    if split(text).any(|w| w.len() > MAX_WORD) {
+        return None;
+    }
+    let words = split(text)
         .map(|w| {
             let mut text = String::new();
             lower_into(w, &mut text);
@@ -60,7 +64,8 @@ pub fn words(text: &str) -> Vec<Word> {
                 capitalized: w.chars().next().is_some_and(char::is_uppercase),
             }
         })
-        .collect()
+        .collect();
+    Some(words)
 }
 
 /// The indexed form of a lower-cased word's stem.
@@ -105,6 +110,10 @@ impl Tokenizer {
         for w in split(text) {
             if out.len() >= MAX_TEXT {
                 return;
+            }
+            if w.len() > MAX_WORD {
+                self.gap(out);
+                continue;
             }
             lower_into(w, &mut self.word);
             if self.stems.len() >= MAX_CACHED_STEMS {
@@ -255,6 +264,9 @@ fn decode_entities(text: &str, out: &mut String) {
 }
 
 fn entity(name: &str) -> Option<char> {
+    if name.is_empty() {
+        return None;
+    }
     if let Some(num) = name.strip_prefix('#') {
         let code = match num.strip_prefix(['x', 'X']) {
             Some(hex) => u32::from_str_radix(hex, 16).ok()?,
@@ -289,8 +301,9 @@ fn entity(name: &str) -> Option<char> {
         "scaron" => '\u{161}',
         "Yuml" => '\u{178}',
         _ => {
-            let n = LATIN1.split_whitespace().position(|e| e == name)?;
-            char::from_u32(0xa0 + n as u32)?
+            static BY_NAME: LazyLock<HashMap<&str, char>> =
+                LazyLock::new(|| LATIN1.split_whitespace().zip('\u{a0}'..='\u{ff}').collect());
+            *BY_NAME.get(name)?
         }
     })
 }
@@ -333,6 +346,12 @@ mod tests {
         };
         assert_eq!(n("\"one\x1ftwo\x1f\""), 1);
         assert_eq!(n("\"two\x1fthree\x1f\""), 0);
+        // Nor a word that was left out.
+        out.clear();
+        t.index(&format!("four {} five", "x".repeat(65)), &mut out);
+        c.execute("INSERT INTO t VALUES(?)", [&out]).unwrap();
+        assert_eq!(n("\"four\x1f\""), 1);
+        assert_eq!(n("\"four\x1ffive\x1f\""), 0);
     }
 
     #[test]
@@ -349,7 +368,7 @@ mod tests {
     fn accents_kept() {
         assert_ne!(index("café"), index("cafe"));
         // A decomposed accent stays inside its word.
-        assert_eq!(words("cafe\u{301}s").len(), 1);
+        assert_eq!(words("cafe\u{301}s").unwrap().len(), 1);
     }
 
     #[test]
@@ -360,7 +379,7 @@ mod tests {
 
     #[test]
     fn query_words() {
-        let w = words("user@Host.com");
+        let w = words("user@Host.com").unwrap();
         let flat: Vec<_> = w.iter().map(|w| (w.text.as_str(), w.capitalized)).collect();
         assert_eq!(flat, [("user", false), ("host", true), ("com", false)]);
     }
@@ -410,5 +429,28 @@ mod tests {
                 start.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn text_is_bounded() {
+        let mut out = String::new();
+        let mut t = Tokenizer::new();
+        for _ in 0..3 {
+            t.index(&"word ".repeat(MAX_TEXT / 4), &mut out);
+        }
+        assert!(out.len() > MAX_TEXT / 2 && out.len() < MAX_TEXT + 1000);
+    }
+
+    #[test]
+    fn many_ampersands_are_cheap() {
+        // Compared with plain text, so that a slow machine does not matter.
+        let time = |s: String| {
+            let start = std::time::Instant::now();
+            std::hint::black_box(html_to_text(&s));
+            start.elapsed().as_secs_f64()
+        };
+        let plain = time("&lt; ".repeat(100_000));
+        let odd = time("&a &".repeat(100_000));
+        assert!(odd < plain * 8.0, "{odd} against {plain}");
     }
 }

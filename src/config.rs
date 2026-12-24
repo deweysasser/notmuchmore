@@ -421,6 +421,22 @@ impl Config {
         Ok(())
     }
 
+    /// Refuses a value that would make later commands fail.
+    pub fn check_database_value(key: &str, value: &str) -> Result<()> {
+        let c = Config {
+            file: None,
+            path: None,
+            database: [(key.to_owned(), value.to_owned())].into(),
+            env: Env::default(),
+        };
+        match key {
+            "new.ignore" => crate::scan::Ignore::new(&c.list(key)).map(|_| ()),
+            "index.as_text" => c.index_config().map(|_| ()),
+            "maildir.synchronize_flags" => c.boolean(key).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     /// Uses the settings stored in the database, below those of the file.
     pub fn use_database(&mut self, mut stored: BTreeMap<String, String>) {
         stored.retain(|k, _| Self::check_database_key(k).is_ok());

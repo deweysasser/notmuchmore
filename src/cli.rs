@@ -7,10 +7,10 @@ use notmuchmore::error::{Error, Result};
 use notmuchmore::new::{self, NewOptions, Report};
 use notmuchmore::query::{self, Node};
 use notmuchmore::search::{Exclude, Search, Window, thread_name};
-use notmuchmore::store::{FilePath, Store};
+use notmuchmore::store::{self, FilePath, Store};
 use notmuchmore::tagop::{self, Change, TagOp};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -231,12 +231,49 @@ pub fn run(args: &[OsString]) -> Result<u8> {
 /// Runs `f` on buffered standard output. A reader that goes away, such as
 /// `head`, is a normal end.
 fn output(f: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
-    let mut out = BufWriter::new(io::stdout().lock());
+    let mut out = stdout();
     let result = f(&mut out).and_then(|()| out.flush().map_err(write_error));
     match result {
         Err(Error::Io(_, e)) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         r => r,
     }
+}
+
+/// Hides control characters, with which a message could tell the terminal to
+/// do things. Used only when writing to one.
+struct Visible<W> {
+    out: W,
+    last: u8,
+}
+
+impl<W: Write> Write for Visible<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut shown = Vec::with_capacity(data.len());
+        for &b in data {
+            shown.push(match b {
+                b'\n' | b'\t' => b,
+                0..0x20 | 0x7f => b'?',
+                // U+0080 to U+009F, which become U+00BF.
+                0x80..0xa0 if self.last == 0xc2 => 0xbf,
+                _ => b,
+            });
+            self.last = b;
+        }
+        self.out.write_all(&shown)?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+fn stdout() -> BufWriter<Box<dyn Write>> {
+    let out = io::stdout().lock();
+    BufWriter::new(if out.is_terminal() {
+        Box::new(Visible { out, last: 0 })
+    } else {
+        Box::new(out)
+    })
 }
 
 fn write_error(e: io::Error) -> Error {
@@ -543,7 +580,8 @@ fn cmd_count(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     }
     let store = ctx.open()?;
     let excluded = ctx.config.list("search.exclude_tags");
-    let count = |text: &str| -> Result<String> {
+    let lastmod = o.flag("lastmod", false);
+    let line = |text: &str| -> Result<String> {
         let node = ctx.parse(text)?;
         store.read(|c| {
             let s = Search::new(c, &node, exclude, &excluded)?;
@@ -552,16 +590,13 @@ fn cmd_count(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                 "files" => s.count_files()?,
                 _ => s.count_messages(),
             };
-            Ok(n.to_string())
+            if !lastmod {
+                return Ok(n.to_string());
+            }
+            // From the same snapshot, or a client could miss a change.
+            let (uuid, revision) = store::revision(c)?;
+            Ok(format!("{n}\t{uuid}\t{revision}"))
         })
-    };
-    let line = |text: &str| -> Result<String> {
-        let mut line = count(text)?;
-        if o.flag("lastmod", false) {
-            let (uuid, revision) = store.revision()?;
-            line += &format!("\t{uuid}\t{revision}");
-        }
-        Ok(line)
     };
     output(|out| {
         if !batch {
@@ -655,24 +690,22 @@ fn cmd_tag(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
 fn tag_batch(ctx: &mut Context, o: &Options, clear: bool) -> Result<u8> {
     let mut store = ctx.open()?;
     let root = ctx.sync_root()?;
-    let mut failed = false;
-    for line in io::BufReader::new(open_input(o)?).split(b'\n') {
-        let line = line.map_err(|e| Error::Io("input".into(), e))?;
-        // Each line sees the effect of the ones before it.
-        let result = tagop::parse_line(&line).and_then(|parsed| {
-            let Some(l) = parsed else { return Ok(()) };
-            let todo = changes(ctx, &store, l.query, &l.ops, clear)?;
-            tagop::change(&mut store, &todo, root.as_deref())
-        });
-        match result {
-            Err(Error::Msg(m)) => {
-                eprintln!("Warning: {m}");
-                failed = true;
+    let input = o.get("input").filter(|p| *p != "-").map(PathBuf::from);
+    let mut input: Box<dyn Read + Send> = match input {
+        None => Box::new(io::stdin()),
+        Some(p) => Box::new(std::fs::File::open(&p).map_err(|e| Error::Io(p, e))?),
+    };
+    // Read elsewhere, so that a slow writer of tags does not hold up others.
+    let (send, lines) = crossbeam_channel::bounded(1024);
+    std::thread::spawn(move || {
+        for line in io::BufReader::new(&mut input).split(b'\n') {
+            if send.send(line).is_err() {
+                return;
             }
-            r => r?,
         }
-    }
-    Ok(u8::from(failed))
+    });
+    let good = tagop::batch(&mut store, &lines, clear, root.as_deref(), |q| ctx.parse(q))?;
+    Ok(u8::from(!good))
 }
 
 const DUMP_FORMATS: [(&str, Option<dump::Format>); 3] = [
@@ -702,7 +735,7 @@ fn cmd_dump(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     match o.get("output") {
         None => {
             // Unlike a search, a dump cut short is a failed backup.
-            let mut out = BufWriter::new(io::stdout().lock());
+            let mut out = stdout();
             write(&mut out)?;
             out.flush().map_err(write_error)?;
         }
@@ -819,5 +852,21 @@ mod tests {
         for bad in [&["--bogus"][..], &["--limit"], &["--batch=maybe"]] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn terminals_get_no_control_characters() {
+        let mut v = Visible {
+            out: Vec::new(),
+            last: 0,
+        };
+        // Also when split in the middle of a character.
+        for part in [
+            &b"a\x1b]0;x\x07\n\tcaf\xc3\xa9\xc2"[..],
+            b"\x9b1m \xe2\x80\x93",
+        ] {
+            v.write_all(part).unwrap();
+        }
+        assert_eq!(v.out, "a?]0;x?\n\tcafé\u{bf}1m –".as_bytes());
     }
 }

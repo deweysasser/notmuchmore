@@ -4,6 +4,7 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::query::{self, Node, id_term};
+use crate::search::sanitize;
 use crate::store::{Store, Tag, find, tags_of};
 use crate::tagop::{self, Change, TagOp, decode, encode};
 use rusqlite::Connection;
@@ -26,6 +27,8 @@ pub struct Include {
     pub config: bool,
     pub properties: bool,
     pub tags: bool,
+    /// Whether `config` was asked for by name.
+    pub any_setting: bool,
 }
 
 impl Include {
@@ -33,6 +36,7 @@ impl Include {
         config: true,
         properties: true,
         tags: true,
+        any_setting: false,
     };
 
     pub fn parse(names: &[String]) -> Result<Include> {
@@ -40,10 +44,11 @@ impl Include {
             config: false,
             properties: false,
             tags: false,
+            any_setting: false,
         };
         for name in names {
             match name.as_str() {
-                "config" => out.config = true,
+                "config" => (out.config, out.any_setting) = (true, true),
                 "properties" => out.properties = true,
                 "tags" => out.tags = true,
                 _ => {
@@ -189,8 +194,25 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
     let parsed = read(input, o)?;
     store.write(|tx| {
         for (k, v) in &parsed.config {
-            match Config::check_database_key(k) {
-                Ok(()) => tx.set_config(k, v)?,
+            // Others can hide mail or change files, and a dump may not be one's
+            // own. Saved searches do nothing until they are used.
+            let harmless = k.starts_with("query.") || k.starts_with("squery.");
+            if !harmless && !o.include.any_setting {
+                eprintln!(
+                    "Warning: the setting {} was not restored. Use --include=config if you trust it.",
+                    sanitize(k)
+                );
+                continue;
+            }
+            let ok = Config::check_database_key(k)
+                .and_then(|()| Config::check_database_value(k, v));
+            match ok {
+                Ok(()) => {
+                    if !harmless {
+                        eprintln!("Restored setting: {}={}", sanitize(k), sanitize(v));
+                    }
+                    tx.set_config(k, v)?
+                }
                 Err(e) => eprintln!("Warning: {e} (skipping)"),
             }
         }
@@ -471,5 +493,25 @@ mod tests {
             s.config().unwrap().into_keys().collect::<Vec<_>>(),
             ["query.ok"]
         );
+    }
+
+    #[test]
+    fn settings_need_to_be_asked_for() {
+        let (_d, mut s) = store(&["a@x"]);
+        let text =
+            "#@ new.ignore /./\n#@ search.exclude_tags inbox\n#@ query.q x\n#@ index.as_text /(/\n";
+        load(&mut s, text, false).unwrap();
+        let keys = |s: &Store| s.config().unwrap().into_keys().collect::<Vec<_>>();
+        assert_eq!(keys(&s), ["query.q"]);
+        let include = Include::parse(&["config".into()]).unwrap();
+        let o = RestoreOptions {
+            accumulate: false,
+            format: None,
+            include,
+            sync: None,
+        };
+        restore(&mut s, text.as_bytes(), &o).unwrap();
+        // One that would make every later command fail is refused even so.
+        assert_eq!(keys(&s), ["new.ignore", "query.q", "search.exclude_tags"]);
     }
 }

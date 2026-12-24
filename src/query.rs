@@ -52,7 +52,10 @@ enum Token {
     And,
     Or,
     Xor,
+    /// The word `not`: covers every term up to the next operator.
     Not,
+    /// A `-` before a term: covers only that one.
+    Minus,
     Star,
     /// A term, with the prefix it was written with.
     Term(Option<String>, Node),
@@ -96,11 +99,18 @@ fn take<'a>(rest: &mut &'a str, stop: impl Fn(char) -> bool) -> &'a str {
     word
 }
 
-fn text_node(field: Field, words: Vec<Word>, phrase: bool, prefix: bool) -> Node {
-    let stem = !phrase && !prefix && words.len() == 1 && !words[0].capitalized;
+/// Finds `text`, as a phrase if it has several words.
+fn text_node(field: Field, text: &str, is_quoted: bool) -> Node {
+    let words: Vec<Word> = text::words(text).unwrap_or_default();
     if words.is_empty() {
         return Node::Nothing;
     }
+    // In `foo-*` the word before the star is complete.
+    let prefix = !is_quoted
+        && text
+            .strip_suffix('*')
+            .is_some_and(|t| t.ends_with(text::is_word_char));
+    let stem = !is_quoted && !prefix && words.len() == 1 && !words[0].capitalized;
     Node::Text(Text {
         field,
         words: words.into_iter().map(|w| w.text).collect(),
@@ -114,6 +124,18 @@ fn is_regex(v: &str) -> bool {
 }
 
 impl Lexer<'_> {
+    /// Like [`text_node`], and says so if there is nothing to look for.
+    fn text(&mut self, field: Field, text: &str, is_quoted: bool) -> Node {
+        let node = text_node(field, text, is_quoted);
+        if node == Node::Nothing && !text.is_empty() {
+            self.warnings.push(format!(
+                "Warning: '{}' matches nothing, because it has no words or one that is too long.",
+                crate::search::sanitize(text)
+            ));
+        }
+        node
+    }
+
     fn field(&self, prefix: &str) -> Option<Field> {
         Some(match prefix {
             "body" => Field::Column("c_body"),
@@ -140,7 +162,7 @@ impl Lexer<'_> {
                 ')' => out.push(Token::Close),
                 '-' | '+' if tail.starts_with(|c: char| !c.is_whitespace() && c != ')') => {
                     if c == '-' {
-                        out.push(Token::Not);
+                        out.push(Token::Minus);
                     }
                 }
                 '*' if tail.is_empty() || tail.starts_with([' ', ')', '\t', '\n']) => {
@@ -149,10 +171,8 @@ impl Lexer<'_> {
                 '"' => {
                     self.rest = tail;
                     let phrase = quoted(&mut self.rest);
-                    out.push(Token::Term(
-                        None,
-                        text_node(Field::Any, text::words(&phrase), true, false),
-                    ));
+                    let node = self.text(Field::Any, &phrase, true);
+                    out.push(Token::Term(None, node));
                     continue;
                 }
                 _ => {
@@ -214,11 +234,7 @@ impl Lexer<'_> {
         {
             return Err(unsupported("a timestamp range"));
         }
-        let prefix = word.ends_with('*');
-        Ok(Token::Term(
-            None,
-            text_node(Field::Any, text::words(word), false, prefix),
-        ))
+        Ok(Token::Term(None, self.text(Field::Any, word, false)))
     }
 
     /// Reads the value of a known prefix, or returns `None`.
@@ -257,7 +273,7 @@ impl Lexer<'_> {
             return Err(unsupported("a regular expression"));
         }
         if let Some(field) = field {
-            return Ok(Some(text_value(field, &value, is_quoted)?));
+            return Ok(Some(self.text_value(field, &value, is_quoted)?));
         }
         let trimmed = value.strip_suffix('/').unwrap_or(&value);
         Ok(Some(match name {
@@ -296,42 +312,29 @@ impl Lexer<'_> {
             },
         }))
     }
+
+    fn text_value(&mut self, field: Field, value: &str, is_quoted: bool) -> Result<Node> {
+        // `subject:"(a b)"` means both words in any order (QRY-12).
+        let Some(inner) = value.trim().strip_prefix('(').filter(|_| is_quoted) else {
+            return Ok(self.text(field, value, is_quoted));
+        };
+        let inner = inner.strip_suffix(')').unwrap_or(inner);
+        if inner.contains(['(', ')', '"', ':']) {
+            return Err(unsupported("a nested query inside a prefix"));
+        }
+        let mut all = Vec::new();
+        for w in inner.split_whitespace() {
+            if ["and", "or", "not", "xor"].contains(&w.to_ascii_lowercase().as_str()) {
+                return Err(unsupported("an operator inside a prefix"));
+            }
+            all.push(self.text(field.clone(), w, false));
+        }
+        Ok(join(all, true))
+    }
 }
 
 fn is_regex_start(v: &str) -> bool {
     v.starts_with('/')
-}
-
-fn text_value(field: Field, value: &str, is_quoted: bool) -> Result<Node> {
-    if !is_quoted {
-        return Ok(text_node(
-            field,
-            text::words(value),
-            false,
-            value.ends_with('*'),
-        ));
-    }
-    // `subject:"(a b)"` means both words in any order (QRY-12).
-    let Some(inner) = value.trim().strip_prefix('(') else {
-        return Ok(text_node(field, text::words(value), true, false));
-    };
-    let inner = inner.strip_suffix(')').unwrap_or(inner);
-    if inner.contains(['(', ')', '"', ':']) {
-        return Err(unsupported("a nested query inside a prefix"));
-    }
-    let mut all = Vec::new();
-    for w in inner.split_whitespace() {
-        if ["and", "or", "not", "xor"].contains(&w.to_ascii_lowercase().as_str()) {
-            return Err(unsupported("an operator inside a prefix"));
-        }
-        all.push(text_node(
-            field.clone(),
-            text::words(w),
-            false,
-            w.ends_with('*'),
-        ));
-    }
-    Ok(join(all, true))
 }
 
 fn join(mut nodes: Vec<Node>, and: bool) -> Node {
@@ -379,16 +382,17 @@ impl Parser {
     }
 
     fn and(&mut self) -> Result<Node> {
-        let mut all = vec![self.run()?];
+        let mut all = vec![self.run(false)?];
         while self.eat(&Token::And) {
-            all.push(self.run()?);
+            all.push(self.run(false)?);
         }
         Ok(join(all, true))
     }
 
     /// Terms with no operator between them: those with the same prefix are
-    /// alternatives, and everything else must match (QRY-3).
-    fn run(&mut self) -> Result<Node> {
+    /// alternatives, and everything else must match (QRY-3). `negated` is
+    /// for the terms after `not`.
+    fn run(&mut self, negated: bool) -> Result<Node> {
         let mut all: Vec<Node> = Vec::new();
         let mut groups: Vec<(String, Vec<Node>)> = Vec::new();
         loop {
@@ -397,12 +401,6 @@ impl Parser {
                     let Some(Token::Term(prefix, node)) = self.tokens.next() else {
                         unreachable!()
                     };
-                    // `is:` is another name for `tag:`, as `mid:` is for `id:`.
-                    let prefix = prefix.map(|p| match p.as_str() {
-                        "is" => "tag".to_owned(),
-                        "mid" => "id".to_owned(),
-                        _ => p,
-                    });
                     match prefix {
                         None => all.push(node),
                         Some(p) => match groups.iter_mut().find(|(q, _)| *q == p) {
@@ -411,7 +409,24 @@ impl Parser {
                         },
                     }
                 }
-                Some(Token::Not | Token::Open) => all.push(self.unary()?),
+                // Inside `not`, another one starts over, so that in
+                // `a not b not c` neither may match.
+                Some(Token::Not | Token::Minus)
+                    if negated && !(all.is_empty() && groups.is_empty()) =>
+                {
+                    break;
+                }
+                Some(Token::Not) => {
+                    self.tokens.next();
+                    self.enter()?;
+                    all.push(Node::Not(Box::new(self.run(true)?)));
+                    self.depth -= 1;
+                }
+                Some(Token::Minus) => {
+                    self.tokens.next();
+                    all.push(Node::Not(Box::new(self.single()?)));
+                }
+                Some(Token::Open) => all.push(self.single()?),
                 Some(Token::Star) => {
                     return Err(Error::msg(
                         "Error: syntax error in query: '*' must be the whole query.",
@@ -430,13 +445,19 @@ impl Parser {
         Ok(join(nodes, true))
     }
 
-    fn unary(&mut self) -> Result<Node> {
+    fn enter(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(Error::msg("Error: query is nested too deeply."));
         }
+        Ok(())
+    }
+
+    /// One term, or a query in parentheses.
+    fn single(&mut self) -> Result<Node> {
+        self.enter()?;
         let node = match self.tokens.next() {
-            Some(Token::Not) => Node::Not(Box::new(self.unary()?)),
+            Some(Token::Minus) => Node::Not(Box::new(self.single()?)),
             Some(Token::Term(_, node)) => node,
             Some(Token::Open) => {
                 // A missing `)` is tolerated (QRY-4).
@@ -505,6 +526,12 @@ pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
         depth: 0,
     };
     let node = parser.or()?;
+    if node.negates_nothing(false) {
+        return Err(Error::msg(
+            "Error: part of the query after 'not', '-' or 'xor' has no words to look for, \
+             so everything would match.",
+        ));
+    }
     match parser.tokens.next() {
         None => Ok(Query {
             node,
@@ -526,6 +553,17 @@ pub fn id_term(id: &str) -> String {
 }
 
 impl Node {
+    /// Whether a term that cannot match anything is negated.
+    fn negates_nothing(&self, negated: bool) -> bool {
+        match self {
+            Node::Nothing => negated,
+            Node::And(v) | Node::Or(v) => v.iter().any(|n| n.negates_nothing(negated)),
+            Node::Xor(a, b) => a.negates_nothing(true) || b.negates_nothing(true),
+            Node::Not(n) => n.negates_nothing(true),
+            _ => false,
+        }
+    }
+
     /// Tags named anywhere in the query, even negated (EXC-1).
     pub fn mentioned_tags<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
@@ -731,7 +769,7 @@ mod tests {
             ("from:a subject:b", "(from:a~ & subject:b~)"),
             ("from:a from:b", "(from:a~ | from:b~)"),
             ("tag:x tag:y", "(t:x | t:y)"),
-            ("tag:x is:y", "(t:x | t:y)"),
+            ("tag:x is:y", "(t:x & t:y)"),
             ("tag:x and tag:y", "(t:x & t:y)"),
             ("tag:x tag:y subject:s", "((t:x | t:y) & subject:s~)"),
             ("a b", "(a~ & b~)"),
@@ -745,6 +783,29 @@ mod tests {
             ("-tag:a -tag:b", "(!t:a & !t:b)"),
             ("+tag:a", "t:a"),
             ("not not a", "!!a~"),
+            // `not` covers all terms up to the next operator, `-` only one.
+            ("tag:a not tag:b tag:c", "(t:a & !(t:b | t:c))"),
+            ("tag:a and not tag:b tag:c", "(t:a & !(t:b | t:c))"),
+            (
+                "tag:a tag:b not tag:c tag:d",
+                "((t:a | t:b) & !(t:c | t:d))",
+            ),
+            ("tag:a not tag:b not tag:c", "(t:a & !t:b & !t:c)"),
+            ("not tag:a b", "!(t:a & b~)"),
+            ("a not b tag:c", "(a~ & !(t:c & b~))"),
+            ("not (tag:a) tag:b", "!(t:b & t:a)"),
+            ("tag:a -tag:b tag:c", "((t:a | t:c) & !t:b)"),
+            ("a not b -c d", "(a~ & !b~ & !c~ & d~)"),
+            ("tag:a not not tag:b", "(t:a & !!t:b)"),
+            ("not -a", "!!a~"),
+            // Without words to look for, these would match everything.
+            ("--", "ERR"),
+            ("not \"!!\"", "ERR"),
+            ("-\"\"", "ERR"),
+            ("a not ()", "ERR"),
+            ("not tag:", "ERR"),
+            ("not (a or \"--\")", "ERR"),
+            ("a xor \"--\"", "ERR"),
             ("(a or b) c", "((a~ | b~) & c~)"),
             ("(a or b", "(a~ | b~)"),
             ("a) b", "(a~ & b~)"),
@@ -769,6 +830,10 @@ mod tests {
             ("\"running\"", "running"),
             ("a-b.c", "a+b+c"),
             ("wild*", "wild*"),
+            // Not a prefix: the word before the punctuation is complete.
+            ("foo-*", "foo~"),
+            ("a.b.*", "a+b"),
+            ("subject:foo-*", "subject:foo~"),
             ("subject:run", "subject:run~"),
             ("subject:\"(b a)\"", "(subject:b~ & subject:a~)"),
             ("to:user@host.com", "to:user+host+com"),
@@ -779,7 +844,8 @@ mod tests {
             ("tag:\"\"\"q\"\"\"", "t:\"q\""),
             ("(tag:a)", "t:a"),
             ("id:o(p@x", "i:o(p@x"),
-            ("id:a mid:b", "i:a,b"),
+            ("id:a mid:b", "(i:a & i:b)"),
+            ("id:a id:b", "i:a,b"),
             ("id:/re/", "i:/re/"),
             ("tag:", "NONE"),
             ("tag:*", "t:*"),
@@ -858,5 +924,20 @@ mod tests {
             assert_eq!(parse(&id_term(id), &[]).unwrap().node, want, "{id}");
         }
         assert_eq!(id_term("q\"u)ote@x"), "id:\"q\"\"u)ote@x\"");
+    }
+
+    #[test]
+    fn words_too_long_to_index_match_nothing() {
+        let long = "x".repeat(65);
+        for q in [
+            format!("https://ex.com/{long}/view"),
+            format!("\"a {long}\""),
+            format!("subject:{long}"),
+            format!("foo-{long}*"),
+        ] {
+            let q = parse(&q, &[]).unwrap();
+            assert_eq!((q.node, q.warnings.len()), (Node::Nothing, 1));
+        }
+        assert!(parse(&format!("tag:a not {long}"), &[]).is_err());
     }
 }

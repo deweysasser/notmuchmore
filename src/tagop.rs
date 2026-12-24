@@ -2,8 +2,11 @@
 
 use crate::error::{Error, Result};
 use crate::maildir;
-use crate::store::{MessageId, Store, Tag, tags_of};
+use crate::query::Node;
+use crate::store::{MessageId, Store, Tag, Tx, tags_of};
+use crossbeam_channel::Receiver;
 use std::collections::BTreeSet;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -134,6 +137,100 @@ pub struct Change {
     pub ops: Vec<TagOp>,
 }
 
+fn change_one(
+    tx: &mut Tx,
+    msg: MessageId,
+    clear: bool,
+    ops: &[TagOp],
+    sync: Option<&Path>,
+) -> Result<()> {
+    let exists: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM message WHERE id = ? AND ghost = 0)")?
+        .query_row([msg], |r| r.get(0))?;
+    if !exists {
+        return Ok(()); // Removed by someone else since the query ran.
+    }
+    let mut tags = tags_of(tx, msg)?;
+    if clear {
+        tags.clear();
+    }
+    apply(ops, &mut tags);
+    if tx.set_tags(msg, &tags)?
+        && let Some(root) = sync
+    {
+        maildir::sync_files(tx, root, msg, &tags)?;
+    }
+    Ok(())
+}
+
+/// Most time one transaction of a batch takes, so that little is lost if it
+/// is killed.
+const MAX_BATCH: Duration = Duration::from_secs(1);
+
+/// Runs lines of `tag --batch`, many to a transaction, as each commit waits
+/// for the disk. Each line sees the effect of those before it. `find` parses a
+/// query. Never waits for input while holding the lock. Returns whether every
+/// line was good.
+pub fn batch(
+    store: &mut Store,
+    lines: &Receiver<io::Result<Vec<u8>>>,
+    clear: bool,
+    sync: Option<&Path>,
+    find: impl Fn(&str) -> Result<Node>,
+) -> Result<bool> {
+    let mut good = true;
+    let mut ops: Vec<TagOp> = Vec::new();
+    // Messages that the current line still has to change.
+    let mut todo: std::vec::IntoIter<MessageId> = Vec::new().into_iter();
+    loop {
+        let mut next = None;
+        if todo.as_slice().is_empty() {
+            match lines.recv() {
+                Ok(line) => next = Some(line),
+                Err(_) => return Ok(good),
+            }
+        }
+        store.write(|tx| {
+            let start = Instant::now();
+            let due = |tx: &Tx| {
+                let t = start.elapsed();
+                t > MAX_BATCH || t > Duration::from_millis(20) && tx.wanted()
+            };
+            loop {
+                for msg in todo.by_ref() {
+                    change_one(tx, msg, clear, &ops, sync)?;
+                    if due(tx) {
+                        return Ok(());
+                    }
+                }
+                let Some(line) = next.take().or_else(|| lines.try_recv().ok()) else {
+                    return Ok(());
+                };
+                let line = line.map_err(|e| Error::Io("input".into(), e))?;
+                let parsed = parse_line(&line).and_then(|l| match l {
+                    Some(l) => Ok(Some((find(l.query)?, l.ops))),
+                    None => Ok(None),
+                });
+                match parsed {
+                    Ok(Some((node, o))) => {
+                        ops = o;
+                        todo = node.matches(tx)?.iter().collect::<Vec<_>>().into_iter();
+                    }
+                    Ok(None) => {}
+                    Err(Error::Msg(m)) => {
+                        eprintln!("Warning: {m}");
+                        good = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+                if due(tx) {
+                    return Ok(());
+                }
+            }
+        })?;
+    }
+}
+
 /// Applies changes, each atomic for its message (TAG-4), renaming files under
 /// `sync` to match. Gives way to other writers between messages.
 pub fn change(store: &mut Store, changes: &[Change], sync: Option<&Path>) -> Result<()> {
@@ -142,24 +239,7 @@ pub fn change(store: &mut Store, changes: &[Change], sync: Option<&Path>) -> Res
         store.write(|tx| {
             let start = Instant::now();
             for c in rest.by_ref() {
-                let mut tags = tags_of(tx, c.msg)?;
-                let exists: bool = tx
-                    .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM message WHERE id = ? AND ghost = 0)",
-                    )?
-                    .query_row([c.msg], |r| r.get(0))?;
-                if !exists {
-                    continue; // Removed by someone else since the query ran.
-                }
-                if c.clear {
-                    tags.clear();
-                }
-                apply(&c.ops, &mut tags);
-                if tx.set_tags(c.msg, &tags)?
-                    && let Some(root) = sync
-                {
-                    maildir::sync_files(tx, root, c.msg, &tags)?;
-                }
+                change_one(tx, c.msg, c.clear, &c.ops, sync)?;
                 if start.elapsed() > Duration::from_millis(20) && tx.wanted() {
                     break;
                 }
