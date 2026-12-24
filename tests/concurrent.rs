@@ -10,20 +10,30 @@ fn tagging_and_searching_while_indexing() {
     h.run(&["new", "--quiet"]);
     h.add(200..6000);
     let mut indexing = h.command(&["new", "--quiet"]).spawn().unwrap();
-    let (mut n, mut worst) = (0, Duration::ZERO);
+    let (mut n, mut times) = (0, Vec::new());
     while indexing.try_wait().unwrap().is_none() {
         let start = Instant::now();
-        h.run(&["tag", &format!("+c{n}"), &format!("id:{}@x", n % 200)]);
-        worst = worst.max(start.elapsed());
+        // Also renames the file, while `new` may be about to read it.
+        let flag = if n / 200 % 2 == 0 {
+            "+flagged"
+        } else {
+            "-flagged"
+        };
+        h.run(&["tag", &format!("+c{n}"), flag, &format!("id:{}@x", n % 200)]);
+        times.push(start.elapsed());
         assert!(h.count("*") >= 200);
         n += 1;
     }
     assert!(indexing.wait().unwrap().success());
-    println!("{n} tag changes while indexing, slowest {worst:?}");
+    times.sort();
+    let (most, worst) = (times[n * 95 / 100], times[n - 1]);
+    println!("{n} tag changes while indexing, 95% within {most:?}, slowest {worst:?}");
     assert!(n >= 3, "indexing ended too soon to test anything");
+    // The target is 250 ms (TXN-8); this leaves room for a debug build on a
+    // busy machine, but not for `new` keeping the lock to itself.
     assert!(
-        worst < Duration::from_secs(5),
-        "a tag change waited {worst:?}"
+        most < Duration::from_secs(1) && worst < Duration::from_secs(5),
+        "tag changes waited {most:?}, one {worst:?}"
     );
     assert_eq!(h.count("*"), 6000);
     for i in 0..n {

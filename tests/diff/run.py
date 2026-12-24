@@ -5,8 +5,8 @@
 
 Without --mail it builds a small corpus that covers the rules in the spec.
 With --mail it uses a copy of DIR (hard links; nothing in DIR is changed) and
-only the commands that make sense for any mail. Differences listed in
-allowed.json are reported but do not fail the run.
+only the commands that make sense for any mail. allowed.json lists intended
+differences with the exact output we should give; anything else fails.
 """
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile
 
@@ -31,9 +31,17 @@ header.List=List-Id
 
 
 def build(root):
-    """Writes the synthetic corpus."""
+    """Writes the synthetic corpus. Every message has its own date, or none, so
+    that the order of results is defined and can be compared."""
+    count = [0]
 
     def m(path, *lines):
+        text = [l for l in lines if isinstance(l, str)]
+        head = lines.index("") if "" in lines else 0
+        if head and path not in ("mh/sub/2", "mh/mbox2") and not any(l.startswith("Date:") for l in text):
+            count[0] += 1
+            date = "Date: Sat, 10 Oct 2026 %02d:%02d:00 +0000" % divmod(count[0], 60)
+            lines = (*lines[:head], date, *lines[head:])
         full = os.path.join(root, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "wb") as f:
@@ -71,7 +79,7 @@ def build(root):
       "Content-Type: message/rfc822", "", "From: inner@example.com", "Subject: innersubj", "Message-ID: <inner@x>", "",
       "innerbody", "--B--")
     for i, how in enumerate(("attachment; filename=fwd.eml", "inline")):
-        m("fwd/%d" % i, alice, me, "Subject: forwarded", dt % 7, "Message-ID: <fwd%d@x>" % i,
+        m("fwd/%d" % i, alice, me, "Subject: forwarded", (dt % 7).replace(":00:", ":%02d:" % i), "Message-ID: <fwd%d@x>" % i,
           "Content-Type: multipart/mixed; boundary=B", "", "--B", "", "see below", "--B", "Content-Type: message/rfc822",
           "Content-Disposition: " + how, "", "From: deep@example.com", "Subject: deepsubj", "", "deeptext", "--B--")
     m("enc/2", alice, me, "Subject: signed", dt % 8, "Message-ID: <signed@x>",
@@ -98,6 +106,14 @@ def build(root):
             ("q@x (Name)", "re: lower"), ("A <a@x>, B <b@x>", "Re:nospace"), ("undisclosed", "Re: "),
             ("=?utf-8?q?=C3=89mile?= <e@x>", 'quote " back \\ slash'), ("<bare@x>", "ctl \x07 bell")]):
         m("names/%d" % i, "From: " + f, "Subject: " + s, "Message-ID: <name%d@x>" % i, "", "n")
+    for i, date in enumerate(["Tue, 13 Oct 2026 10:00:00", "Tue Oct 13 10:01:00 2026", "13 October 2026 10:02:00", "13-Oct-2026 10:03:00",
+                              "2026-10-13 10:04:00", "10/13/2026 10:05", "Oct 13, 2026 10:06:00 AM", "Tue, 13 Oct 2026 10:07:00 EST",
+                              "Tue, 13 Oct 26 10:08:00 +0100", "Tuesday, 13-Oct-26 10:09:00 GMT", "Tue, 13 Oct 2026 10:10:00 +0000 (UTC)"]):
+        m("dates/%d" % i, "From: d@x", "Subject: dated", "Message-ID: <date%d@x>" % i, "Date: " + date, "", "n")
+    m("asia/1", "From: a@x", "Subject: =?gb2312?B?1tDOxNfW?=", "Message-ID: <gb@x>", "Content-Type: text/plain; charset=gb2312", "",
+      b"\xd6\xd0\xce\xc4")
+    m("asia/2", "From: a@x", b"Subject: raw caf\xe9 header", "Message-ID: <raw@x>", "", "n")
+    m("asia/3", "From: a@x", "Subject: url", "Message-ID: <url@x>", "", "https://ex.com/" + "q" * 70 + "/view")
     m("names/nofrom", "From:", "Subject:", "Message-ID: <nofrom@x>", "", "n")
     m("names/onlyto", "To: x@y", "", "n")
 
@@ -116,7 +132,9 @@ QUERIES = [
     "tag:a or", "*  and tag:inbox", "foo:bar", "a1@x", "example.com", "", "AND", "tag:inbox AND NOT from:alice",
     "from:alice from:bob", "from:alice or from:bob and subject:attach", "property:a=b", "subject:café", "-tag:inbox",
     "subject:run", "from:smiths", 'subject:"(plans detailed)"', "tag:deleted", "idbody3", "don't", "deeptext", "deepsubj",
-    "attachment:fwd.eml", "attachment:signature.asc", "tag:attachment", "tag:signed", "signedtext",
+    "tag:inbox not tag:flagged tag:replied", "tag:inbox and not tag:flagged tag:replied",
+    "not tag:flagged wizard", "wizard not fox tag:flagged", "is:flagged tag:inbox", "id:a1@x mid:a2@x", "tag:inbox -tag:flagged wizard",
+    "wizard-*", "wiz-*", "https://ex.com/" + "z" * 70 + "/view", "ex.com view", "subject:dated", "subject:café header", "中文", "attachment:fwd.eml", "attachment:signature.asc", "tag:attachment", "tag:signed", "signedtext",
 ]
 
 
@@ -125,6 +143,7 @@ class Side:
         self.name, self.binary = name, binary
         self.home = os.path.join(base, name)
         self.root = os.path.join(self.home, "mail")
+        self.step, self.seen = 0, {}
         os.makedirs(self.home)
         if source:
             shutil.copytree(source, self.root, copy_function=os.link, ignore=shutil.ignore_patterns(".notmuch"))
@@ -135,7 +154,22 @@ class Side:
         keep = {k: v for k, v in os.environ.items() if k in ("PATH", "LD_LIBRARY_PATH")}
         self.env = dict(keep, HOME=self.home, TZ="UTC", LC_ALL="C.UTF-8")
 
+    def settle(self):
+        """Gives folders old times, new ones only where something changed. How
+        a folder changed just now is treated depends on the clock."""
+        self.step += 1
+        for path, dirs, files in os.walk(self.root):
+            if ".notmuch" in dirs:
+                dirs.remove(".notmuch")
+            here = (sorted(dirs), sorted(files))
+            if self.seen.get(path, (None,))[0] != here:
+                self.seen[path] = (here, 1_700_000_000 + 10 * self.step)
+            os.utime(path, (self.seen[path][1],) * 2)
+
     def run(self, args, stdin=b""):
+        if args[0] == "new":
+            os.makedirs(os.path.join(self.root, ".notmuch"), exist_ok=True)
+            self.settle()
         p = subprocess.run([self.binary, *args], input=stdin, capture_output=True, env=self.env, cwd=self.home, timeout=3000)
         return p.returncode, p.stdout, p.stderr
 
@@ -160,7 +194,7 @@ class Diff:
         with open(os.path.join(HERE, "allowed.json")) as f:
             self.allowed = json.load(f)
         self.same = self.expected = 0
-        self.used, self.bad = set(), []
+        self.used, self.bad, self.found = set(), [], {}
 
     def check(self, args, stdin=b"", unordered=False, only_ref_ok=False):
         r, o = self.ref.run(args, stdin), self.ours.run(args, stdin)
@@ -173,13 +207,15 @@ class Diff:
             self.same += 1
             return True
         name = " ".join(args)
-        for i, rule in enumerate(self.allowed):
-            if re.search(rule["command"], name) and rule.get("only", "") in (b.decode("utf-8", "replace") + o[2].decode("utf-8", "replace")):
-                self.expected += 1
-                self.used.add(i)
-                if self.verbose:
-                    print("allowed (%s): %s" % (rule["why"], name))
-                return False
+        ours = b.decode("utf-8", "backslashreplace").splitlines()
+        rule = self.allowed.get(name)
+        if rule and (rule["exit"], rule["ours"]) == (o[0], ours):
+            self.expected += 1
+            self.used.add(name)
+            if self.verbose:
+                print("allowed (%s): %s" % (rule["why"], name))
+            return False
+        self.found[name] = {"exit": o[0], "ours": ours}
         self.bad.append(name)
         print("DIFFERENT: %s   exit %d / %d   %s" % (name, r[0], o[0], o[2].decode("utf-8", "replace").strip()[:200]))
         la, lb = a.splitlines(), b.splitlines()
@@ -200,6 +236,7 @@ def main():
     p.add_argument("--mail")
     p.add_argument("--words", nargs="*", default=[])
     p.add_argument("-v", action="store_true")
+    p.add_argument("--found", metavar="FILE", help="write new differences here, in the form of allowed.json")
     a = p.parse_args()
     ref = os.environ.get("NOTMUCH_REF") or sys.exit("Set NOTMUCH_REF to a notmuch binary.")
     base = tempfile.mkdtemp(prefix="nmdiff", dir=os.environ.get("NMDIFF_TMP"))
@@ -226,21 +263,22 @@ def main():
         shutil.rmtree(base, ignore_errors=True)
     print("%d same, %d allowed, %d different" % (d.same, d.expected, len(d.bad)))
     if not a.mail:
-        for i, rule in enumerate(d.allowed):
-            if i not in d.used and not rule.get("mail_only"):
-                print("UNUSED rule: %s (%s)" % (rule["command"], rule["why"]))
+        for name in d.allowed.keys() - d.used:
+            print("UNUSED rule: %s (%s)" % (name, d.allowed[name]["why"]))
+    if a.found:
+        with open(a.found, "w") as f:
+            json.dump(d.found, f, indent=1, ensure_ascii=False)
     sys.exit(bool(d.bad))
 
 
 def synthetic(d):
     for q in QUERIES:
         d.check(["count", "--", q])
-        # Messages with the same date come in no particular order.
-        d.check(["search", "--output=messages", "--format=json", "--", q], unordered=True)
-        d.check(["search", "--", q], unordered=True)
+        d.check(["search", "--output=messages", "--format=json", "--", q])
+        d.check(["search", "--", q])
     for o in ("--exclude=false", "--exclude=all", "--exclude=flag", "--sort=oldest-first", "--format=json"):
         for q in ("*", "tag:inbox", "from:bob", "id:a1@x"):
-            d.check(["search", o, "--", q], unordered=True)
+            d.check(["search", o, "--", q])
     for args in (["--output=tags", "*"], ["--output=files", "id:a1@x"], ["--output=files", "--duplicate=2", "*"],
                  ["--output=messages", "--duplicate=2", "*"], ["--output=messages", "--format=json", "id:a1@x id:a2@x"],
                  ["--output=messages", "--format=text0", "id:a1@x"], ["--output=messages", "--format=json", "id:none"],
@@ -269,7 +307,7 @@ def synthetic(d):
         d.check(["tag", *args])
         state()
     d.check(["count", "*"])
-    d.check(["search", "*"], unordered=True)
+    d.check(["search", "*"])
     d.check(["tag", "--batch"], b"+b1 -- id:a1@x\nbad line\n# c\n\n+b%20 id:a1@x\n-b1 +c -- from:alice\n")
     state()
     d.check(["restore"], b"#notmuch-dump batch-tag:3 config,properties,tags\n#@ query.q2 abc\n#= a2@x k=v%20w k=2\n"

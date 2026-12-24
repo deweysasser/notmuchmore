@@ -309,8 +309,24 @@ fn entity(name: &str) -> Option<char> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Checks that `work` on four times as much takes about four times as
+    /// long. An absolute limit would depend on the machine and its load.
+    pub(crate) fn assert_linear(what: &str, n: usize, work: impl Fn(usize)) {
+        let time = |n: usize| {
+            (0..3)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    work(n);
+                    start.elapsed().as_secs_f64()
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (one, four) = (time(n), time(4 * n));
+        assert!(four < one * 9.0 + 0.01, "{what}: {one} s, then {four} s");
+    }
 
     fn index(text: &str) -> String {
         let mut out = String::new();
@@ -420,14 +436,9 @@ mod tests {
             "&#",
             "</a='>'>",
         ] {
-            let html = unit.repeat(1_000_000 / unit.len());
-            let start = std::time::Instant::now();
-            html_to_text(&html);
-            assert!(
-                start.elapsed().as_secs_f32() < 2.0,
-                "{unit}: {:?}",
-                start.elapsed()
-            );
+            assert_linear(unit, 100_000 / unit.len(), |n| {
+                html_to_text(&unit.repeat(n));
+            });
         }
     }
 

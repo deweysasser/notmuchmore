@@ -342,6 +342,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::tests::assert_linear;
 
     fn try_doc(raw: &[u8]) -> Option<Doc> {
         parse(raw, &IndexConfig::default(), &mut Tokenizer::new())
@@ -518,13 +519,10 @@ mod tests {
 
     #[test]
     fn mbox_scan_is_linear() {
-        let raw = format!(
-            "From x\nSubject: s\n\n{}",
-            " \nFrom x\nA: b\n".repeat(60_000)
-        );
-        let start = std::time::Instant::now();
-        assert!(try_doc(raw.as_bytes()).is_some());
-        assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+        assert_linear("separators", 5_000, |n| {
+            let raw = format!("From x\nSubject: s\n\n{}", " \nFrom x\nA: b\n".repeat(n));
+            assert!(try_doc(raw.as_bytes()).is_some());
+        });
     }
 
     #[test]
@@ -599,15 +597,10 @@ mod tests {
 
     #[test]
     fn address_list_is_linear() {
-        let raw = format!("From: {} <a@x>\nSubject: s\n\nx", "word, ".repeat(150_000));
-        let start = std::time::Instant::now();
-        parse(
-            raw.as_bytes(),
-            &IndexConfig::default(),
-            &mut Tokenizer::new(),
-        )
-        .unwrap();
-        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert_linear("names", 10_000, |n| {
+            let raw = format!("From: {} <a@x>\nSubject: s\n\nx", "word, ".repeat(n));
+            assert!(try_doc(raw.as_bytes()).is_some());
+        });
     }
 
     #[test]

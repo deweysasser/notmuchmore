@@ -218,7 +218,7 @@ pub fn batch(
                     }
                     Ok(None) => {}
                     Err(Error::Msg(m)) => {
-                        eprintln!("Warning: {m}");
+                        eprintln!("Warning: {}", crate::search::sanitize(&m));
                         good = false;
                     }
                     Err(e) => return Err(e),

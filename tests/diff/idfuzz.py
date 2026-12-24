@@ -22,7 +22,7 @@ for j in range(3000):
     open(work+"/mail/r%05d"%j,"w").write("From: a@b\nSubject: r%d\nMessage-ID: <uniq%d@q>\nReferences: %s\n\nx\n"%(j,j,v))
 env=dict(os.environ,HOME=work); out=[]
 for b in (ref,ours):
-    subprocess.run([b,"new"],env=env,capture_output=True,cwd=work)
+    subprocess.run([b,"new"],env=env,capture_output=True,cwd=work,check=True)
     # file -> id
     ids={}; th={}
     for l in subprocess.run([b,"dump"],env=env,capture_output=True,cwd=work).stdout.splitlines()[1:]: pass
@@ -53,3 +53,4 @@ if a!=b and "-v" in sys.argv:
         if got[0]!=got[1]: lone.append((v,got))
     for v,g in lone[:45]: print(repr(v),g[0],"|",g[1])
     print(len(lone),"files get another id")
+sys.exit(a!=b or bool(bad))

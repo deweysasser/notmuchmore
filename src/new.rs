@@ -1160,4 +1160,66 @@ mod tests {
         let y = s.read(|c| files_of(c, crate::store::find(c, "y@x")?.unwrap()));
         assert_eq!(y.unwrap().len(), 1);
     }
+
+    #[test]
+    fn a_folder_that_just_changed_is_looked_at_again() {
+        // Its mtime may not move for a second change in the same tick.
+        let mut m = Mail::new();
+        m.new_mail();
+        m.put("in/cur/1:2,", "a", "x");
+        let now = SystemTimes::ago(0);
+        let dirs = ["", "in", "in/cur"].map(|d| m.root().join(d));
+        dirs.iter().for_each(|d| now.set(d));
+        assert_eq!(m.new_mail().added, 1);
+        m.put("in/cur/2:2,", "b", "x");
+        dirs.iter().for_each(|d| now.set(d));
+        assert_eq!(m.new_mail().added, 1);
+    }
+
+    #[test]
+    fn a_file_that_came_back_is_not_removed() {
+        let mut m = Mail::new();
+        m.put("in/cur/1:2,", "a", "x");
+        m.new_mail();
+        let (mut store, root) = (m.store(), m.root());
+        std::thread::sleep(Duration::from_millis(30));
+        let mut found = store
+            .read(|c| scan::scan(c, &root, &scan::Ignore::default(), true))
+            .unwrap();
+        found
+            .removed
+            .push(crate::store::tests::file("in/cur", "1:2,"));
+        let options = NewOptions::default();
+        let mut job = Job {
+            root,
+            index: IndexConfig::default(),
+            new_tags: BTreeSet::new(),
+            sync_flags: true,
+            autocommit: 0,
+            options: &options,
+            report: Report::default(),
+            unfinished: HashSet::new(),
+            ignored: String::new(),
+            failed: false,
+        };
+        assert!(!job.pass(&mut store, &found).unwrap());
+        assert_eq!(m.dump().len(), 1);
+    }
+
+    #[test]
+    fn text_left_out_of_date_is_fixed_by_the_next_run() {
+        let mut m = Mail::new();
+        m.put("in/cur/1:2,", "a", "alpha");
+        m.new_mail();
+        // As if killed after adding a second file but before its text.
+        m.store()
+            .write(|tx| {
+                tx.execute("DELETE FROM fts", [])?;
+                Ok(tx.execute("UPDATE message SET stale = 1", [])?)
+            })
+            .unwrap();
+        assert_eq!(m.hits("alpha"), 0);
+        m.new_mail();
+        assert_eq!(m.hits("alpha"), 1);
+    }
 }

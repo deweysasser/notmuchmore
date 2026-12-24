@@ -75,6 +75,15 @@ impl Include {
     }
 }
 
+/// What we complain about may come from a message or from another's dump.
+fn warning(what: &str) -> String {
+    format!("Warning: {}", sanitize(what))
+}
+
+macro_rules! warn {
+    ($($arg:tt)*) => { eprintln!("{}", warning(&format!($($arg)*))) };
+}
+
 fn io_error(e: io::Error) -> Error {
     Error::Io("dump".into(), e)
 }
@@ -132,7 +141,7 @@ fn write_message(
 ) -> Result<()> {
     if format == Format::Sup && mid.starts_with('#') {
         // It would read back as a comment or a setting.
-        eprintln!("Warning: the sup format cannot hold message {mid} (skipping)");
+        warn!("the sup format cannot hold message {mid} (skipping)");
         return Ok(());
     }
     if include.tags {
@@ -198,14 +207,14 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
             // own. Saved searches do nothing until they are used.
             let harmless = k.starts_with("query.") || k.starts_with("squery.");
             if !harmless && !o.include.any_setting {
-                eprintln!(
-                    "Warning: the setting {} was not restored. Use --include=config if you trust it.",
+                warn!(
+                    "the setting {} was not restored. Use --include=config if you trust it.",
                     sanitize(k)
                 );
                 continue;
             }
-            let ok = Config::check_database_key(k)
-                .and_then(|()| Config::check_database_value(k, v));
+            let ok =
+                Config::check_database_key(k).and_then(|()| Config::check_database_value(k, v));
             match ok {
                 Ok(()) => {
                     if !harmless {
@@ -213,7 +222,7 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
                     }
                     tx.set_config(k, v)?
                 }
-                Err(e) => eprintln!("Warning: {e} (skipping)"),
+                Err(e) => warn!("{e} (skipping)"),
             }
         }
         // Several lines may name one message; all of them count.
@@ -224,7 +233,7 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
                     let again = seen.insert(msg, ()).is_some();
                     tx.set_properties(msg, props, again || o.accumulate)?;
                 }
-                None => eprintln!("Warning: cannot apply properties to missing message: {mid}"),
+                None => warn!("cannot apply properties to missing message: {mid}"),
             }
         }
         Ok(())
@@ -238,7 +247,7 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
                     clear: !o.accumulate,
                     ops,
                 }),
-                None => eprintln!("Warning: cannot apply tags to missing message: {mid}"),
+                None => warn!("cannot apply tags to missing message: {mid}"),
             }
         }
         Ok(out)
@@ -271,17 +280,14 @@ fn read(input: impl Read, o: &RestoreOptions) -> Result<Parsed> {
             match (o.include.config, pair(rest, b' ')) {
                 (true, Some((k, v))) => out.config.push((k, v)),
                 (true, None) => {
-                    eprintln!("Warning: cannot parse config line: {} (skipping)", shown())
+                    warn!("cannot parse config line: {} (skipping)", shown())
                 }
                 _ => {}
             }
         } else if let Some(rest) = text.strip_prefix(b"#= ") {
             match (o.include.properties, properties(rest)) {
                 (true, Some(p)) => out.properties.push(p),
-                (true, None) => eprintln!(
-                    "Warning: cannot parse property line: {} (skipping)",
-                    shown()
-                ),
+                (true, None) => warn!("cannot parse property line: {} (skipping)", shown()),
                 _ => {}
             }
         } else if text.starts_with(HEADER.as_bytes()) {
@@ -290,7 +296,7 @@ fn read(input: impl Read, o: &RestoreOptions) -> Result<Parsed> {
             let format = *format.get_or_insert_with(|| detect(text));
             match tag_line(text, format) {
                 Ok(t) => out.tags.extend(t),
-                Err(e) => eprintln!("Warning: {e} (skipping)"),
+                Err(e) => warn!("{e} (skipping)"),
             }
         }
     }
@@ -513,5 +519,13 @@ mod tests {
         restore(&mut s, text.as_bytes(), &o).unwrap();
         // One that would make every later command fail is refused even so.
         assert_eq!(keys(&s), ["new.ignore", "query.q", "search.exclude_tags"]);
+    }
+
+    #[test]
+    fn warnings_do_not_control_the_terminal() {
+        assert_eq!(
+            warning("cannot use \x1b]0;x\x07"),
+            "Warning: cannot use ?]0;x?"
+        );
     }
 }

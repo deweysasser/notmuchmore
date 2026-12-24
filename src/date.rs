@@ -7,6 +7,9 @@ const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
+/// Longer than any real date with comments.
+const MAX_LENGTH: usize = 1000;
+
 #[derive(Default)]
 struct Found {
     year: Option<i32>,
@@ -22,6 +25,9 @@ struct Found {
 /// Seconds since the epoch, or `None` if this is not a possible date. A date
 /// without a zone counts as UTC (RFC 5322's `-0000`).
 pub fn parse(text: &str) -> Option<i64> {
+    if text.len() > MAX_LENGTH {
+        return None;
+    }
     let mut f = Found::default();
     for word in without_comments(text).split(|c: char| c.is_whitespace() || c == ',') {
         f.word(word)?;
@@ -124,8 +130,8 @@ impl Found {
                 && date.len() == 10
                 && time.starts_with(|c: char| c.is_ascii_digit())
             {
-                self.word(date)?;
-                return self.word(time);
+                self.number_or_date(date)?;
+                return self.time(time);
             }
             if word.contains(':') {
                 return self.time(word);
@@ -209,5 +215,41 @@ impl Found {
         };
         // `EST -0500` says it twice, and the number is more reliable.
         self.zone.get_or_insert(hours * 60);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_dates_are_harmless() {
+        // An abort here would stop indexing at the same message every time.
+        let small_stack = std::thread::Builder::new().stack_size(256 << 10);
+        let done = small_stack.spawn(|| {
+            for unit in [
+                "1234567890T",
+                "1:1",
+                "+",
+                "(",
+                "1-",
+                "GMT+",
+                "1:1:1Z",
+                "Jan ",
+            ] {
+                assert_eq!(parse(&unit.repeat(90_000)), None, "{unit}");
+            }
+            for odd in [
+                "é1 Dec 2026",
+                "1 Dec 99999999999",
+                "1 Dec 2026 +é",
+                "0-0-0",
+                "::",
+                "1 Dec 262143 23:59:60",
+            ] {
+                parse(odd);
+            }
+        });
+        done.unwrap().join().unwrap();
     }
 }

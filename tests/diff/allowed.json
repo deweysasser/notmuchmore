@@ -1,6 +1,88 @@
-[
-  {"command": "-- -tag:inbox$", "why": "notmuch ignores a leading '-' and returns the opposite of what was asked (Q3)"},
-  {"command": "-- (subject:run|from:smiths)$", "why": "Q1: from: and subject: match by stem, as documented"},
-  {"command": "--output=files --duplicate=2 \\*$", "why": "which file counts as the second is not defined"},
-  {"command": "^count sorcerer$", "why": "B3: words of a removed copy no longer match"}
-]
+{
+ "count -- -tag:inbox": {
+  "why": "notmuch ignores a leading '-' and returns the opposite of what was asked (Q3)",
+  "exit": 0,
+  "ours": [
+   "0"
+  ]
+ },
+ "search --output=messages --format=json -- -tag:inbox": {
+  "why": "notmuch ignores a leading '-' and returns the opposite of what was asked (Q3)",
+  "exit": 0,
+  "ours": [
+   "[]"
+  ]
+ },
+ "search -- -tag:inbox": {
+  "why": "notmuch ignores a leading '-' and returns the opposite of what was asked (Q3)",
+  "exit": 0,
+  "ours": []
+ },
+ "count -- subject:run": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "2"
+  ]
+ },
+ "search --output=messages --format=json -- subject:run": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "[\"a2@x\",",
+   "\"a1@x\"]"
+  ]
+ },
+ "search -- subject:run": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "thread:T0  December 02 [2/2(3)] Alice Smith, Bob; Running detailed plans (flagged inbox replied)"
+  ]
+ },
+ "count -- from:smiths": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "6"
+  ]
+ },
+ "search --output=messages --format=json -- from:smiths": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "[\"signed@x\",",
+   "\"fwd1@x\",",
+   "\"fwd0@x\",",
+   "\"mime@x\",",
+   "\"a3@x\",",
+   "\"a1@x\"]"
+  ]
+ },
+ "search -- from:smiths": {
+  "why": "Q1: from: and subject: match by stem, as documented",
+  "exit": 0,
+  "ours": [
+   "thread:T0  December 08 [1/1] Alice Smith; signed (inbox signed unread)",
+   "thread:T1  December 07 [1/1] Alice Smith; forwarded (inbox unread)",
+   "thread:T2  December 07 [1/1] Alice Smith; forwarded (inbox unread)",
+   "thread:T3  December 06 [1/1] Alice Smith; attach (attachment inbox unread)",
+   "thread:T4  December 03 [1/2] Smith, Carol| Dan; ghostchild (inbox unread)",
+   "thread:T5  December 01 [1/2(3)] Alice Smith| Bob; Running detailed plans (flagged inbox replied)"
+  ]
+ },
+ "search --output=files --duplicate=2 *": {
+  "why": "which file counts as the second is not defined",
+  "exit": 0,
+  "ours": [
+   "ROOT/arch/cur/a1dup:2,F"
+  ]
+ },
+ "count sorcerer": {
+  "why": "B3: words of a removed copy no longer match",
+  "exit": 0,
+  "ours": [
+   "0"
+  ]
+ }
+}
