@@ -6,7 +6,8 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::message::{self, Doc, IndexConfig};
-use crate::store::{Added, FilePath, MessageId, Removed, Store, Tag, Tx, files_of, tags_of};
+use crate::scan::Seen;
+use crate::store::{Added, MessageId, Removed, Store, Tag, Tx, files_of, next_stale, tags_of};
 use crate::text::Tokenizer;
 use crate::{hooks, maildir, scan};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -22,6 +23,8 @@ const YIELD_CHECK: Duration = Duration::from_millis(20);
 const MAX_THREADS: usize = 8;
 /// Parsed messages waiting to be written, per thread.
 const WINDOW: usize = 64;
+/// How much text to read for one message with many different copies.
+const MAX_REBUILD: usize = 4 * crate::text::MAX_TEXT;
 /// How often to rescan when files move while we look.
 const MAX_PASSES: usize = 3;
 
@@ -157,6 +160,10 @@ struct Job<'a> {
     report: Report,
     /// Directories to look at again next time.
     unfinished: HashSet<Vec<u8>>,
+    /// The `new.ignore` setting, to notice a change.
+    ignored: String,
+    /// A file could not be read in this pass.
+    failed: bool,
 }
 
 /// Runs `new`, hooks included.
@@ -180,6 +187,9 @@ pub fn run(
     let mut store = Store::create(&paths.index_dir)?;
     config.use_database(store.config()?);
     let ignore = scan::Ignore::new(&config.list("new.ignore"))?;
+    let ignored = config.list("new.ignore").join("\n");
+    // What was ignored left no record, so only a full scan can find it.
+    let full = options.full_scan || store.ignored()?.is_some_and(|old| old != ignored);
     let mut job = Job {
         root: paths.mail_root,
         index: config.index_config()?,
@@ -193,9 +203,11 @@ pub fn run(
         options,
         report: Report::default(),
         unfinished: HashSet::new(),
+        ignored,
+        failed: false,
     };
     for pass in 1..=MAX_PASSES {
-        let found = store.read(|c| scan::scan(c, &job.root, &ignore, options.full_scan))?;
+        let found = store.read(|c| scan::scan(c, &job.root, &ignore, full))?;
         if pass == 1 {
             job.report.found = first.then_some(found.files);
             if first && !options.quiet {
@@ -250,9 +262,10 @@ impl Job<'_> {
         self.options.interrupt.load(Ordering::Relaxed)
     }
 
-    /// Applies one scan. Returns whether it settled everything.
+    /// Applies one scan. Returns whether another would not find more to do.
     fn pass(&mut self, store: &mut Store, found: &scan::Scan) -> Result<bool> {
         self.unfinished.clear();
+        self.failed = false;
         // All additions come first: a moved file must join its message before
         // the old name goes, or the message and its tags would go too (NEW-4).
         self.add_all(store, &found.added)?;
@@ -260,7 +273,11 @@ impl Job<'_> {
             self.report.interrupted = true;
             return Ok(false);
         }
-        let settled = self.remove_all(store, found)?;
+        // A missing file may be the one that could not be read, or one that
+        // moved while we looked. When in doubt, a message stays.
+        let hidden = found.hidden || self.failed;
+        let doubt = hidden || found.moves_possible(&self.root);
+        let settled = self.remove_all(store, found, doubt)? && self.update_stale(store, doubt)?;
         if self.report.interrupted {
             return Ok(false);
         }
@@ -274,12 +291,20 @@ impl Job<'_> {
                 let done = settled && !self.unfinished.contains(&dir.path);
                 tx.set_dir_mtime(&dir.path, dir.settled_mtime().filter(|_| done))?;
             }
-            Ok(())
+            for dir in &found.unread {
+                tx.set_dir_mtime(dir, None)?;
+            }
+            tx.set_ignored(&self.ignored)
         })?;
-        Ok(settled)
+        if hidden && !settled {
+            eprintln!(
+                "Warning: some missing messages were kept, because not everything could be read."
+            );
+        }
+        Ok(settled || hidden)
     }
 
-    fn add_all(&mut self, store: &mut Store, files: &[FilePath]) -> Result<()> {
+    fn add_all(&mut self, store: &mut Store, files: &[Seen]) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
@@ -288,7 +313,8 @@ impl Job<'_> {
             .min(MAX_THREADS);
         let (root, index) = (self.root.clone(), self.index.clone());
         std::thread::scope(|scope| {
-            let parse = |tok: &mut Tokenizer, i: usize| read(&files[i].under(&root), &index, tok);
+            let parse =
+                |tok: &mut Tokenizer, i: usize| read(&files[i].path.under(&root), &index, tok);
             let parsed = Pipeline::start(
                 scope,
                 threads,
@@ -306,19 +332,17 @@ impl Job<'_> {
     fn write_all(
         &mut self,
         store: &mut Store,
-        files: &[FilePath],
+        files: &[Seen],
         mut parsed: Pipeline<Parsed>,
     ) -> Result<()> {
-        let mut tok = Tokenizer::new();
         let mut done = 0;
         while done < files.len() && !self.interrupted() {
             store.write(|tx| {
-                let mut merge = BTreeSet::new();
                 let mut in_batch = 0;
                 let mut checked = Instant::now();
                 while done < files.len() {
                     if let Some(p) = parsed.next()? {
-                        self.add_one(tx, &files[done], p, &mut merge)?;
+                        self.add_one(tx, &files[done], p)?;
                         done += 1;
                         in_batch += 1;
                         if self.interrupted()
@@ -334,24 +358,14 @@ impl Job<'_> {
                         checked = Instant::now();
                     }
                 }
-                // Once per batch rather than per file, so that many copies of
-                // one message do not cost quadratic time.
-                for msg in merge {
-                    self.rebuild(tx, msg, &mut tok)?;
-                }
                 Ok(())
             })?;
         }
         Ok(())
     }
 
-    fn add_one(
-        &mut self,
-        tx: &mut Tx,
-        file: &FilePath,
-        parsed: Parsed,
-        merge: &mut BTreeSet<MessageId>,
-    ) -> Result<()> {
+    fn add_one(&mut self, tx: &mut Tx, seen: &Seen, parsed: Parsed) -> Result<()> {
+        let file = &seen.path;
         let path = file.under(&self.root);
         self.report.processed += 1;
         if self.options.verbose && !self.options.quiet {
@@ -361,6 +375,9 @@ impl Job<'_> {
             Parsed::Doc(doc) => doc,
             Parsed::NotMail => {
                 eprintln!("Note: Ignoring non-mail file: {}", path.display());
+                if seen.known {
+                    tx.replace_file(file, None)?;
+                }
                 return Ok(());
             }
             Parsed::Vanished => {
@@ -370,10 +387,14 @@ impl Job<'_> {
             Parsed::Failed(why) => {
                 eprintln!("Warning: {}: {why}", path.display());
                 self.report.errors += 1;
+                self.failed = true;
                 self.unfinished.insert(file.dir.clone());
                 return Ok(());
             }
         };
+        if seen.known && tx.replace_file(file, Some(&doc))? {
+            return tx.set_stamp(file, seen.stamp);
+        }
         match tx.add_file(file, &doc)? {
             Added::Known => {}
             Added::New(msg) => {
@@ -391,8 +412,10 @@ impl Job<'_> {
                 add_content_tags(&doc, &mut tags);
                 tx.set_tags(msg, &tags)?;
                 self.sync_tags(tx, msg)?;
-                merge.insert(msg);
             }
+        }
+        if seen.stamp != 0 {
+            tx.set_stamp(file, seen.stamp)?;
         }
         Ok(())
     }
@@ -406,25 +429,36 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Indexes a message again from whichever of its files can be read.
+    /// Indexes a message again from its files.
     fn rebuild(&self, tx: &mut Tx, msg: MessageId, tok: &mut Tokenizer) -> Result<()> {
-        let docs: Vec<Doc> = files_of(tx, msg)?
-            .iter()
-            .filter_map(|f| match read(&f.under(&self.root), &self.index, tok) {
-                Parsed::Doc(d) => Some(*d),
-                _ => None,
-            })
-            .collect();
+        let mid: String =
+            tx.query_row("SELECT mid FROM message WHERE id = ?", [msg], |r| r.get(0))?;
+        let mut docs: Vec<Doc> = Vec::new();
+        let mut hashes = HashSet::new();
+        let mut size = 0;
+        for f in files_of(tx, msg)? {
+            match read(&f.under(&self.root), &self.index, tok) {
+                // Another message under this name is for the next scan to sort out.
+                Parsed::Doc(d) if d.mid == mid && hashes.insert(d.hash) => {
+                    size += d.columns.iter().map(String::len).sum::<usize>();
+                    docs.push(*d);
+                    if size > MAX_REBUILD {
+                        break;
+                    }
+                }
+                // Keep the old text, and try again next time.
+                Parsed::Failed(_) => return Ok(()),
+                _ => {}
+            }
+        }
         tx.replace_text(msg, &docs)
     }
 
     /// Removes what is gone. Returns whether nothing had to be put off.
-    fn remove_all(&mut self, store: &mut Store, found: &scan::Scan) -> Result<bool> {
+    fn remove_all(&mut self, store: &mut Store, found: &scan::Scan, doubt: bool) -> Result<bool> {
         if found.removed.is_empty() {
             return Ok(true);
         }
-        let moving = found.moves_possible(&self.root);
-        let mut tok = Tokenizer::new();
         let mut settled = true;
         let mut rest = found.removed.iter().peekable();
         while rest.peek().is_some() {
@@ -433,11 +467,11 @@ impl Job<'_> {
                 break;
             }
             store.write(|tx| {
-                let mut merge = BTreeSet::new();
+                let mut in_batch = 0;
                 let mut checked = Instant::now();
                 for file in rest.by_ref() {
                     let back = file.under(&self.root).symlink_metadata().is_ok();
-                    if back || (moving && tx.is_last_file(file)? == Some(true)) {
+                    if back || (doubt && tx.is_last_file(file)? == Some(true)) {
                         self.unfinished.insert(file.dir.clone());
                         settled = false;
                         continue;
@@ -447,19 +481,56 @@ impl Job<'_> {
                         Removed::File(msg) => {
                             self.report.renamed += 1;
                             self.sync_tags(tx, msg)?;
-                            merge.insert(msg);
                         }
                         Removed::Unknown => {}
                     }
+                    in_batch += 1;
+                    if self.autocommit > 0 && in_batch >= self.autocommit {
+                        break;
+                    }
                     if checked.elapsed() >= YIELD_CHECK {
-                        if tx.wanted() {
+                        if self.interrupted() || tx.wanted() {
                             break;
                         }
                         checked = Instant::now();
                     }
                 }
-                for msg in merge {
-                    self.rebuild(tx, msg, &mut tok)?;
+                Ok(())
+            })?;
+        }
+        Ok(settled)
+    }
+
+    /// Brings the text of messages up to date whose files changed, once for
+    /// all changes, and removes those without files. This includes any left
+    /// by an earlier run. Returns whether nothing had to be put off.
+    fn update_stale(&mut self, store: &mut Store, doubt: bool) -> Result<bool> {
+        let mut tok = Tokenizer::new();
+        let mut settled = true;
+        let mut last = 0;
+        while store.read(|c| next_stale(c, last))?.is_some() {
+            if self.interrupted() {
+                self.report.interrupted = true;
+                return Ok(false);
+            }
+            store.write(|tx| {
+                let mut checked = Instant::now();
+                while let Some(msg) = next_stale(tx, last)? {
+                    last = msg;
+                    if tx.has_files(msg)? {
+                        self.rebuild(tx, msg, &mut tok)?;
+                    } else if doubt {
+                        settled = false;
+                    } else {
+                        tx.remove_message(msg)?;
+                        self.report.removed += 1;
+                    }
+                    if checked.elapsed() >= YIELD_CHECK {
+                        if self.interrupted() || tx.wanted() {
+                            break;
+                        }
+                        checked = Instant::now();
+                    }
                 }
                 Ok(())
             })?;
@@ -690,6 +761,8 @@ mod tests {
             options: &options,
             report: Report::default(),
             unfinished: HashSet::new(),
+            ignored: String::new(),
+            failed: false,
         };
         let mut store = store;
         assert!(!job.pass(&mut store, &found).unwrap());
@@ -894,5 +967,197 @@ mod tests {
             }
             out
         })
+    }
+
+    fn mode(m: &Mail, path: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(m.root().join(path), mode).unwrap();
+    }
+
+    /// Makes every folder look old, so that `new` trusts its mtime.
+    fn settle(m: &mut Mail) {
+        // Always the same time, or the folders would look changed.
+        let old = SystemTimes(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+        let mut dirs = vec![m.root()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.file_type().unwrap().is_dir() && e.file_name() != ".notmuch" {
+                    dirs.push(e.path());
+                }
+            }
+            if std::fs::File::open(&d).is_ok() {
+                old.set(&d);
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_new_folder_is_found_later() {
+        let mut m = Mail::new();
+        m.new_mail(); // Creating the index changes the root's mtime.
+        std::fs::create_dir_all(m.root().join("sub/cur")).unwrap();
+        m.put("sub/cur/1:2,", "a", "x");
+        mode(&m, "sub", 0);
+        settle(&mut m);
+        assert_eq!(m.new_mail().errors, 1);
+        mode(&m, "sub", 0o755);
+        settle(&mut m);
+        assert_eq!(m.new_mail().added, 1);
+    }
+
+    #[test]
+    fn unreadable_file_is_read_later() {
+        let mut m = Mail::new();
+        m.new_mail();
+        m.put("in/cur/1:2,", "a", "x");
+        mode(&m, "in/cur/1:2,", 0);
+        settle(&mut m);
+        assert_eq!(m.new_mail().errors, 1);
+        mode(&m, "in/cur/1:2,", 0o644);
+        assert_eq!(m.new_mail().added, 1);
+    }
+
+    #[test]
+    fn nothing_is_forgotten_while_something_is_unreadable() {
+        let mut m = Mail::new();
+        for d in ["old/cur", "arch/cur"] {
+            std::fs::create_dir_all(m.root().join(d)).unwrap();
+        }
+        m.put("in/cur/1:2,S", "a", "x");
+        m.put("old/cur/2:2,S", "b", "x");
+        m.new_mail();
+        m.tag("a", &["precious"]);
+        m.tag("b", &["dear"]);
+        // The new name cannot be read; the whole old folder goes.
+        m.mv("in/cur/1:2,S", "arch/cur/1:2,FS");
+        m.mv("old/cur/2:2,S", "in/cur/2:2,S");
+        std::fs::remove_dir_all(m.root().join("old")).unwrap();
+        mode(&m, "arch/cur/1:2,FS", 0);
+        let r = m.new_mail();
+        assert_eq!((r.removed, r.renamed), (0, 1));
+        assert_eq!(m.dump(), ["a: precious", "b: dear"]);
+        // Nor can the folder it moved to.
+        mode(&m, "arch/cur/1:2,FS", 0o644);
+        mode(&m, "arch", 0);
+        assert_eq!(m.new_mail().removed, 0);
+        assert_eq!(m.new_mail().removed, 0);
+        mode(&m, "arch", 0o755);
+        settle(&mut m);
+        m.new_mail();
+        assert_eq!(m.dump(), ["a: flagged precious", "b: dear"]);
+        // What had to wait is done once everything can be read.
+        m.rm("arch/cur/1:2,FS");
+        assert_eq!(m.new_mail().removed, 1);
+    }
+
+    #[test]
+    fn unreadable_folder_keeps_its_tags() {
+        let mut m = Mail::new();
+        m.put("in/cur/1:2,S", "a", "x");
+        m.new_mail();
+        m.tag("a", &["precious"]);
+        mode(&m, "in/cur", 0);
+        assert_eq!(m.new_mail().removed, 0);
+        mode(&m, "in/cur", 0o755);
+        m.new_mail();
+        assert_eq!(m.dump(), ["a: precious"]);
+    }
+
+    #[test]
+    fn names_reused_for_other_messages() {
+        let mut m = Mail::new();
+        std::fs::create_dir_all(m.root().join("mh")).unwrap();
+        for (n, id) in [("1", "x"), ("2", "y"), ("3", "z"), ("4", "w")] {
+            m.put(&format!("mh/{n}"), id, &format!("body{id}"));
+        }
+        m.new_mail();
+        for id in ["x", "y", "z", "w"] {
+            m.tag(id, &[&format!("tag{id}")]);
+        }
+        // Packed after a removal, as MH does.
+        m.rm("mh/1");
+        m.mv("mh/2", "mh/1");
+        m.mv("mh/3", "mh/2");
+        m.mv("mh/4", "mh/3");
+        let r = m.new_mail();
+        assert_eq!((r.added, r.removed), (0, 1));
+        assert_eq!(m.dump(), ["w: tagw", "y: tagy", "z: tagz"]);
+        assert_eq!(
+            (m.hits("bodyx"), m.hits("bodyy"), m.hits("bodyw")),
+            (0, 1, 1)
+        );
+        // Two trade places.
+        m.mv("mh/1", "mh/t");
+        m.mv("mh/2", "mh/1");
+        m.mv("mh/t", "mh/2");
+        let r = m.new_mail();
+        assert_eq!((r.added, r.removed), (0, 0));
+        assert_eq!(m.dump(), ["w: tagw", "y: tagy", "z: tagz"]);
+        // Edited in place.
+        m.put("mh/1", "z", "longer edited text");
+        m.new_mail();
+        assert_eq!((m.hits("bodyz"), m.hits("edited")), (0, 1));
+        assert_eq!(m.dump(), ["w: tagw", "y: tagy", "z: tagz"]);
+    }
+
+    #[test]
+    fn mail_no_longer_ignored_is_found() {
+        let mut m = Mail::with("[new]\nignore=skipme\n");
+        m.new_mail();
+        std::fs::create_dir_all(m.root().join("skipme")).unwrap();
+        m.put("skipme/1", "a", "x");
+        settle(&mut m);
+        assert_eq!(m.new_mail().added, 0);
+        let file = m.0.path().join("config");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("ignore=skipme", "")).unwrap();
+        let env = Env([(OsString::from("HOME"), m.0.path().into())].into());
+        m.1 = Config::load(Some(file.as_os_str()), env).unwrap();
+        assert_eq!(m.new_mail().added, 1);
+    }
+
+    #[test]
+    fn flags_mean_nothing_without_synchronization() {
+        let mut m = Mail::with("[maildir]\nsynchronize_flags=false\n");
+        m.put("in/cur/1:2,", "a", "x");
+        m.new_mail();
+        m.tag("a", &["mine", "unread"]);
+        m.mv("in/cur/1:2,", "in/cur/1:2,FS");
+        m.new_mail();
+        assert_eq!(m.dump(), ["a: mine unread"]);
+    }
+
+    #[test]
+    fn second_copy_adds_its_content_tags() {
+        let mut m = Mail::new();
+        m.put("in/cur/1:2,S", "a", "x");
+        m.new_mail();
+        std::fs::write(
+            m.root().join("in/cur/2:2,S"),
+            "From: a@x\nMessage-ID: <a@x>\nContent-Disposition: attachment; filename=f\n\nx",
+        )
+        .unwrap();
+        m.new_mail();
+        assert_eq!(m.dump(), ["a: attachment inbox"]);
+    }
+
+    #[test]
+    fn flag_rename_never_takes_over_another_messages_file() {
+        let mut m = Mail::new();
+        m.put("in/cur/1:2,", "x", "x");
+        m.put("in/cur/1:2,S", "y", "x");
+        m.new_mail();
+        m.rm("in/cur/1:2,S");
+        let mut s = m.store();
+        let root = m.root();
+        s.write(|tx| {
+            let x = crate::store::find(tx, "x@x")?.unwrap();
+            tx.set_tags(x, &BTreeSet::new())?;
+            maildir::sync_files(tx, &root, x, &BTreeSet::new())
+        })
+        .unwrap();
+        let y = s.read(|c| files_of(c, crate::store::find(c, "y@x")?.unwrap()));
+        assert_eq!(y.unwrap().len(), 1);
     }
 }

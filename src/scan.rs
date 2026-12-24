@@ -4,7 +4,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::store::FilePath;
 use regex::bytes::Regex;
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::Metadata;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -69,21 +69,44 @@ impl DirState {
     }
 }
 
+/// A file to read.
+#[derive(Debug, Clone)]
+pub struct Seen {
+    pub path: FilePath,
+    /// Differs if another file has taken the name. 0 in `cur` and `new`,
+    /// where names are unique.
+    pub stamp: i64,
+    /// The index has this name, for a file with another stamp.
+    pub known: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Scan {
-    pub added: Vec<FilePath>,
+    pub added: Vec<Seen>,
     pub removed: Vec<FilePath>,
     /// Directories whose contents were compared, for storing their mtime.
     pub listed: Vec<DirState>,
     pub gone_dirs: Vec<Vec<u8>>,
     /// Things that could not be read.
     pub errors: Vec<Error>,
+    /// Directories to look at again, even if nothing above them changes.
+    pub unread: Vec<Vec<u8>>,
+    /// Something exists that could not be read, and that may be where
+    /// missing files went.
+    pub hidden: bool,
     /// Files seen, if every directory was listed.
     pub files: usize,
     all: Vec<DirState>,
 }
 
 impl Scan {
+    fn failed(&mut self, e: Error, dir: &[u8]) {
+        let gone = matches!(&e, Error::Io(_, e) if e.kind() == std::io::ErrorKind::NotFound);
+        self.hidden |= !gone;
+        self.errors.push(e);
+        self.unread.push(dir.to_owned());
+    }
+
     /// Whether a file could have moved between directories mid-scan, so that
     /// it was seen in neither. Then nothing may be treated as deleted.
     pub fn moves_possible(&self, root: &Path) -> bool {
@@ -99,6 +122,16 @@ pub fn now() -> i64 {
 
 fn mtime(m: &Metadata) -> i64 {
     m.mtime() * 1_000_000_000 + m.mtime_nsec()
+}
+
+/// Identifies the file now under a name. Never 0.
+fn stamp(path: &Path) -> i64 {
+    let Ok(m) = std::fs::metadata(path) else {
+        return 1; // Reading it will tell what is wrong.
+    };
+    let mix = |h: i64, v: i64| (h ^ v).wrapping_mul(0x5851_f42d_4c95_7f2d).rotate_left(29);
+    let h = mix(mix(mix(1, m.ino() as i64), mtime(&m)), m.len() as i64);
+    if h == 0 { 1 } else { h }
 }
 
 fn join(root: &Path, rel: &[u8]) -> PathBuf {
@@ -144,7 +177,7 @@ pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<
             Ok(m) => m,
             Err(e) if path.is_empty() => return Err(e),
             Err(e) => {
-                out.errors.push(e);
+                out.failed(e, &path);
                 continue;
             }
         };
@@ -187,18 +220,19 @@ pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<
             Ok(())
         });
         if let Err(e) = listing.at(&abs) {
-            out.errors.push(e);
+            out.failed(e, &path);
             continue;
         }
         // A fixed order, so that thread IDs and file order are repeatable.
         names.sort_by(|a, b| a.0.cmp(&b.0));
+        let unique_names = matches!(path.rsplit(|&b| b == b'/').next(), Some(b"cur" | b"new"));
         let is_maildir = names.iter().any(|(n, _)| n == b"cur" || n == b"new");
 
-        let mut files: BTreeSet<Vec<u8>> = match known {
-            None => BTreeSet::new(),
+        let mut files: BTreeMap<Vec<u8>, i64> = match known {
+            None => BTreeMap::new(),
             Some((id, _)) => c
-                .prepare_cached("SELECT name FROM file WHERE dir = ?")?
-                .query_map([id], |r| r.get(0))?
+                .prepare_cached("SELECT name, stamp FROM file WHERE dir = ?")?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?,
         };
         let mut gone = children;
@@ -216,7 +250,7 @@ pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<
                 match std::fs::metadata(&target).at(&target) {
                     Ok(m) => (m.is_dir(), m.is_file()),
                     Err(e) => {
-                        out.errors.push(e);
+                        out.failed(e, &path);
                         complete = false;
                         continue;
                     }
@@ -225,21 +259,30 @@ pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<
                 (kind.is_dir(), kind.is_file())
             };
             if is_dir {
-                if was_file {
-                    files.insert(name.clone());
+                if let Some(stamp) = was_file {
+                    files.insert(name.clone(), stamp);
                 }
                 if !(is_maildir && name == b"tmp") {
                     subdirs.push(rel);
                 }
             } else if is_file {
                 out.files += 1;
+                let stamp = if unique_names {
+                    0
+                } else {
+                    stamp(&join(root, &rel))
+                };
                 if was_dir {
                     gone.insert(rel);
                 }
-                if !was_file {
-                    out.added.push(FilePath {
-                        dir: path.clone(),
-                        name,
+                if was_file != Some(stamp) {
+                    out.added.push(Seen {
+                        path: FilePath {
+                            dir: path.clone(),
+                            name,
+                        },
+                        stamp,
+                        known: was_file.is_some(),
                     });
                 }
             }
@@ -247,7 +290,7 @@ pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<
         stack.extend(subdirs.into_iter().rev().map(|p| (p, Some(here.clone()))));
         // After an error we cannot tell what is really missing (NEW-12).
         if complete {
-            out.removed.extend(files.into_iter().map(|name| FilePath {
+            out.removed.extend(files.into_keys().map(|name| FilePath {
                 dir: path.clone(),
                 name,
             }));

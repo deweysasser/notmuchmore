@@ -43,6 +43,8 @@ pub struct IndexConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Doc {
     pub mid: String,
+    /// Tells whether two files are identical.
+    pub hash: i64,
     /// notmuch's name for a message with an over-long ID.
     pub legacy: Option<String>,
     /// Referenced IDs, oldest first, without duplicates or the message itself.
@@ -280,6 +282,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
         doc: Doc {
             legacy: header::legacy_id(&mid),
             mid,
+            hash: header::file_hash(file),
             refs,
             parent,
             timestamp: date

@@ -127,6 +127,14 @@ pub fn sync_files(tx: &mut Tx, root: &Path, msg: MessageId, tags: &BTreeSet<Tag>
             continue;
         };
         let (from, to) = (file.under(root), want.under(root));
+        if tx.is_known(&want)? {
+            // That file is gone or moved, and only `new` can tell which.
+            eprintln!(
+                "Warning: {}: not renamed, because the index has another message there. Run 'notmuchmore new'.",
+                from.display()
+            );
+            continue;
+        }
         match rename_new(&from, &to) {
             Ok(()) => tx.rename_file(&file, &want)?,
             Err(e) => eprintln!("Warning: {}", Error::Io(from, e)),

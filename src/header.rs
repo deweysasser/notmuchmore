@@ -192,6 +192,12 @@ fn sha1_id(parts: &[&[u8]]) -> String {
     format!("notmuch-sha1-{hex}")
 }
 
+/// A short hash of a file's bytes.
+pub fn file_hash(file: &[u8]) -> i64 {
+    let hash = Sha1::digest(file);
+    i64::from_le_bytes(std::array::from_fn(|i| hash[i]))
+}
+
 /// The ID for a file without one (DAT-6).
 pub fn file_id(file: &[u8]) -> String {
     sha1_id(&[file])

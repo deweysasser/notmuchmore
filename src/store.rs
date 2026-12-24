@@ -6,7 +6,7 @@ use crate::message::{COLUMNS, Doc};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -17,20 +17,29 @@ pub type Tag = Vec<u8>;
 pub type MessageId = i64;
 
 const FILE_NAME: &str = "notmuchmore.db";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// `message.ghost`: referenced but never seen. `file.id` order is file order
 /// (IDX-16). Tags, files, properties and words belong to real messages only.
 /// `message_ts` and `file_dir` hold all that searching needs, since reading
 /// the wide `message` rows is what takes time. `ref.ord` keeps References order, for finding ancestors.
+///
+/// AUTOINCREMENT: an ID is never used again, because commands choose messages
+/// in one transaction and change them in a later one.
+///
+/// `message.stale`: the files no longer match the indexed text, or there are
+/// none left. Kept in the database so that the work can stop at any time.
+/// `file.hash` is of the contents, `file.stamp` detects another file under the
+/// same name (0 if the name cannot be reused).
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE message(
-    id INTEGER PRIMARY KEY, mid TEXT UNIQUE NOT NULL, legacy TEXT, thread INTEGER NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, mid TEXT UNIQUE NOT NULL, legacy TEXT, thread INTEGER NOT NULL,
     ghost INTEGER NOT NULL, ts INTEGER NOT NULL DEFAULT 0, sender TEXT NOT NULL DEFAULT '',
     author TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
-    lastmod INTEGER NOT NULL DEFAULT 0, parent INTEGER);
+    lastmod INTEGER NOT NULL DEFAULT 0, parent INTEGER, stale INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX message_stale ON message(id) WHERE stale = 1;
 CREATE INDEX message_thread ON message(thread);
 CREATE INDEX message_ts ON message(ts, id, thread) WHERE ghost = 0;
 CREATE INDEX message_lastmod ON message(lastmod) WHERE ghost = 0;
@@ -40,12 +49,13 @@ CREATE TABLE ref(
     PRIMARY KEY(msg, target)) WITHOUT ROWID;
 CREATE INDEX ref_target ON ref(target);
 CREATE TABLE dir(
-    id INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, folder BLOB NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, path BLOB UNIQUE NOT NULL, folder BLOB NOT NULL,
     parent INTEGER, mtime INTEGER);
 CREATE INDEX dir_folder ON dir(folder);
 CREATE INDEX dir_parent ON dir(parent);
 CREATE TABLE file(
-    id INTEGER PRIMARY KEY, msg INTEGER NOT NULL, dir INTEGER NOT NULL, name BLOB NOT NULL,
+    id INTEGER PRIMARY KEY AUTOINCREMENT, msg INTEGER NOT NULL, dir INTEGER NOT NULL,
+    name BLOB NOT NULL, hash INTEGER NOT NULL, stamp INTEGER NOT NULL DEFAULT 0,
     UNIQUE(dir, name));
 CREATE INDEX file_msg ON file(msg);
 CREATE INDEX file_dir ON file(dir, msg);
@@ -57,6 +67,10 @@ CREATE TABLE property(
     PRIMARY KEY(msg, key, value)) WITHOUT ROWID;
 ";
 
+/// Bound on the indexed text of one message, in bytes per column. SQLite
+/// refuses values over 1e9 bytes, and that error would come back on every run.
+const MAX_MERGED: usize = 4 * crate::text::MAX_TEXT;
+
 pub struct Store {
     conn: Connection,
     lock: Lock,
@@ -67,7 +81,7 @@ pub struct Store {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Added {
     New(MessageId),
-    /// Another file of a known message. Its text still has to be merged.
+    /// Another file of a known message.
     Duplicate(MessageId),
     /// Already recorded, by an earlier or concurrent run.
     Known,
@@ -76,7 +90,7 @@ pub enum Added {
 /// What removing a file did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removed {
-    /// The message has other files. Its text has to be rebuilt from them.
+    /// The message has other files.
     File(MessageId),
     Message,
     Unknown,
@@ -279,6 +293,18 @@ impl Store {
         self.read(|c| Ok((meta(c, "uuid")?, meta(c, "revision")?)))
     }
 
+    /// The `new.ignore` setting that directory records were made with.
+    pub fn ignored(&self) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta WHERE key = 'ignore'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            )
+        })
+    }
+
     pub fn config(&self) -> Result<BTreeMap<String, String>> {
         self.read(|c| {
             let mut q = c.prepare("SELECT key, value FROM config")?;
@@ -304,6 +330,15 @@ pub fn files_of(c: &Connection, msg: MessageId) -> Result<Vec<FilePath>> {
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The first message after `after` whose text does not match its files.
+pub fn next_stale(c: &Connection, after: MessageId) -> Result<Option<MessageId>> {
+    Ok(
+        c.prepare_cached("SELECT id FROM message WHERE stale = 1 AND id > ? ORDER BY id LIMIT 1")?
+            .query_row([after], |r| r.get(0))
+            .optional()?,
+    )
 }
 
 pub fn tags_of(c: &Connection, msg: MessageId) -> Result<BTreeSet<Tag>> {
@@ -395,7 +430,14 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Forgets a directory and everything under it, if it holds no files.
+    /// Records the `new.ignore` setting in use.
+    pub fn set_ignored(&mut self, list: &str) -> Result<()> {
+        self.execute("INSERT OR REPLACE INTO meta VALUES('ignore', ?)", [list])?;
+        Ok(())
+    }
+
+    /// Forgets a directory and everything under it, but for files and what
+    /// leads to them.
     pub fn remove_dir(&mut self, path: &[u8]) -> Result<()> {
         self.dirs.clear();
         let mut below = path.to_owned();
@@ -404,7 +446,9 @@ impl Tx<'_> {
         end.push(b'/' + 1);
         self.execute(
             "DELETE FROM dir WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
-             AND NOT EXISTS(SELECT 1 FROM file WHERE file.dir = dir.id)",
+             AND NOT EXISTS(SELECT 1 FROM file JOIN dir AS d ON d.id = file.dir
+                 WHERE d.path = dir.path OR (d.path >= CAST(dir.path || '/' AS BLOB)
+                     AND d.path < CAST(dir.path || '0' AS BLOB)))",
             params![path, below, end],
         )?;
         Ok(())
@@ -425,9 +469,12 @@ impl Tx<'_> {
             .optional()?;
         let duplicate = matches!(row, Some((_, false)));
         let id = self.link(row.map(|r| r.0), doc, duplicate)?;
-        self.prepare_cached("INSERT INTO file(msg, dir, name) VALUES(?, ?, ?)")?
-            .execute(params![id, dir, path.name])?;
-        if !duplicate {
+        let before = self.contents(id)?;
+        self.prepare_cached("INSERT INTO file(msg, dir, name, hash) VALUES(?, ?, ?, ?)")?
+            .execute(params![id, dir, path.name, doc.hash])?;
+        if duplicate {
+            self.compare_contents(id, &before)?;
+        } else {
             self.prepare_cached(
                 "UPDATE message SET ghost = 0, legacy = ?, ts = ?, sender = ?, author = ?, subject = ? WHERE id = ?",
             )?
@@ -440,6 +487,67 @@ impl Tx<'_> {
         } else {
             Added::New(id)
         })
+    }
+
+    /// What a message's text is made of: its different files, in order.
+    fn contents(&self, msg: MessageId) -> Result<Vec<i64>> {
+        let mut q = self.prepare_cached("SELECT hash FROM file WHERE msg = ? ORDER BY id")?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for hash in q.query_map([msg], |r| r.get(0))? {
+            let hash = hash?;
+            if seen.insert(hash) {
+                out.push(hash);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Marks a message whose contents changed. A mere rename does not count.
+    fn compare_contents(&self, msg: MessageId, before: &[i64]) -> Result<()> {
+        if self.contents(msg)? != before {
+            self.prepare_cached("UPDATE message SET stale = 1 WHERE id = ?")?
+                .execute([msg])?;
+        }
+        Ok(())
+    }
+
+    /// Remembers which file has this name.
+    pub fn set_stamp(&mut self, path: &FilePath, stamp: i64) -> Result<()> {
+        let dir = self.dir(&path.dir)?;
+        self.prepare_cached("UPDATE file SET stamp = ? WHERE dir = ? AND name = ?")?
+            .execute(params![stamp, dir, path.name])?;
+        Ok(())
+    }
+
+    /// Takes note of new contents under a known name. With `Some`, returns
+    /// whether it is still the same message; if not, or with `None`, the name
+    /// is taken from the old message, which is left stale and maybe without
+    /// files until it is known whether they moved.
+    pub fn replace_file(&mut self, path: &FilePath, doc: Option<&Doc>) -> Result<bool> {
+        let dir = self.dir(&path.dir)?;
+        let row: Option<(i64, i64, String)> = self
+            .prepare_cached(
+                "SELECT file.id, msg, mid FROM file JOIN message ON message.id = msg WHERE dir = ? AND name = ?",
+            )?
+            .query_row(params![dir, path.name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((file, msg, mid)) = row else {
+            return Ok(false);
+        };
+        let before = self.contents(msg)?;
+        let same = doc.filter(|d| d.mid == mid);
+        match same {
+            Some(d) => self.execute("UPDATE file SET hash = ? WHERE id = ?", [d.hash, file])?,
+            None => self.execute("DELETE FROM file WHERE id = ?", [file])?,
+        };
+        self.compare_contents(msg, &before)?;
+        if self.contents(msg)? != before {
+            self.touch(msg)?;
+        }
+        Ok(same.is_some())
     }
 
     /// Joins a message to everything it refers to (THR-2, THR-3), creating
@@ -524,7 +632,7 @@ impl Tx<'_> {
         let mut merged = first.columns.clone();
         for doc in &docs[1..] {
             for (all, one) in merged.iter_mut().zip(&doc.columns) {
-                if all != one && !one.is_empty() {
+                if all != one && !one.is_empty() && all.len() + one.len() <= MAX_MERGED {
                     if !all.is_empty() {
                         all.push_str("\x1d\x1f");
                     }
@@ -536,7 +644,7 @@ impl Tx<'_> {
             .execute([msg])?;
         self.insert_text(msg, &merged)?;
         self.prepare_cached(
-            "UPDATE message SET ts = ?, sender = ?, author = ?, subject = ? WHERE id = ?",
+            "UPDATE message SET stale = 0, ts = ?, sender = ?, author = ?, subject = ? WHERE id = ?",
         )?
         .execute(params![
             first.timestamp,
@@ -571,16 +679,25 @@ impl Tx<'_> {
         let Some((file, msg)) = row else {
             return Ok(Removed::Unknown);
         };
+        let before = self.contents(msg)?;
         self.execute("DELETE FROM file WHERE id = ?", [file])?;
-        let more: bool = self.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file WHERE msg = ?)",
-            [msg],
-            |r| r.get(0),
-        )?;
-        if more {
+        if self.has_files(msg)? {
+            self.compare_contents(msg, &before)?;
             self.touch(msg)?;
             return Ok(Removed::File(msg));
         }
+        self.remove_message(msg)?;
+        Ok(Removed::Message)
+    }
+
+    pub fn has_files(&self, msg: MessageId) -> Result<bool> {
+        Ok(self
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM file WHERE msg = ?)")?
+            .query_row([msg], |r| r.get(0))?)
+    }
+
+    /// Removes a message that has no files left.
+    pub fn remove_message(&mut self, msg: MessageId) -> Result<()> {
         self.revision += 1;
         for sql in [
             "DELETE FROM fts WHERE rowid = ?",
@@ -598,7 +715,7 @@ impl Tx<'_> {
         self.execute("DELETE FROM ref WHERE msg = ?", [msg])?;
         self.execute(
             "UPDATE message SET ghost = 1, legacy = NULL, ts = 0, sender = '', author = '', subject = '',
-             lastmod = 0, parent = NULL WHERE id = ?",
+             lastmod = 0, parent = NULL, stale = 0 WHERE id = ?",
             [msg],
         )?;
         for id in targets.into_iter().chain([msg]) {
@@ -607,16 +724,19 @@ impl Tx<'_> {
                 [id],
             )?;
         }
-        Ok(Removed::Message)
+        Ok(())
+    }
+
+    /// Whether a name is recorded, for any message.
+    pub fn is_known(&self, path: &FilePath) -> Result<bool> {
+        Ok(self.is_last_file(path)?.is_some())
     }
 
     /// Records a rename within the mail store.
     pub fn rename_file(&mut self, from: &FilePath, to: &FilePath) -> Result<()> {
         let (old, new) = (self.dir(&from.dir)?, self.dir(&to.dir)?);
-        self.prepare_cached(
-            "UPDATE OR REPLACE file SET dir = ?, name = ? WHERE dir = ? AND name = ?",
-        )?
-        .execute(params![new, to.name, old, from.name])?;
+        self.prepare_cached("UPDATE file SET dir = ?, name = ? WHERE dir = ? AND name = ?")?
+            .execute(params![new, to.name, old, from.name])?;
         Ok(())
     }
 
@@ -900,7 +1020,8 @@ pub(crate) mod tests {
             s.read(|c| Ok(c.query_row(all, [want], |r| r.get::<_, bool>(0))?))
                 .unwrap()
         };
-        assert!(is(",a,a/b/cur,a/b2"));
+        // Nothing above a folder with files goes either.
+        assert!(is(",a,a/b,a/b/cur,a/b2"));
         assert_eq!(folder_of(b"a/cur"), b"a");
         assert_eq!(folder_of(b"new"), b"");
         assert_eq!(folder_of(b"a/xcur"), b"a/xcur");
@@ -965,5 +1086,27 @@ pub(crate) mod tests {
             seen += 1;
         }
         assert_eq!(seen, 5, "database, WAL, shared memory and two locks");
+    }
+
+    #[test]
+    fn ids_are_never_reused() {
+        let (_dir, mut s) = store();
+        let Added::New(old) = add(&mut s, "1", &doc("a", &[], "")) else {
+            panic!()
+        };
+        s.write(|tx| {
+            tx.set_properties(old, &[("k".into(), "v".into())], true)?;
+            tx.remove_file(&file("in/cur", "1"))
+        })
+        .unwrap();
+        assert_eq!(number(&s, "SELECT count(*) FROM property"), 0);
+        // A tag change that chose `a` before this must not reach `b`.
+        assert_ne!(add(&mut s, "2", &doc("b", &[], "")), Added::New(old));
+    }
+
+    #[test]
+    fn commits_survive_power_loss() {
+        let (_dir, s) = store();
+        assert_eq!(number(&s, "PRAGMA synchronous"), 2);
     }
 }

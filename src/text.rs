@@ -10,6 +10,8 @@ use unicode_normalization::char::is_combining_mark;
 
 /// Longest word indexed, in bytes. Longer runs are encoded data, not words.
 pub const MAX_WORD: usize = 64;
+/// Bound on the tokens of one text column of one file, in bytes.
+pub const MAX_TEXT: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 /// A token no word can equal. It takes a position, so phrases cannot cross it.
 const GAP: &str = "\x1d\x1f";
 /// Bound on the stem cache; words in mail are heavily skewed, so clearing is rare.
@@ -101,6 +103,9 @@ impl Tokenizer {
 
     fn index_with(&mut self, text: &str, name: Option<&str>, out: &mut String) {
         for w in split(text) {
+            if out.len() >= MAX_TEXT {
+                return;
+            }
             lower_into(w, &mut self.word);
             if self.stems.len() >= MAX_CACHED_STEMS {
                 self.stems.clear();
