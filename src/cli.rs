@@ -147,7 +147,7 @@ impl Context {
     /// Opens the index and applies settings stored in it.
     fn open(&mut self) -> Result<Store> {
         let store = Store::open(&self.index_dir()?)?;
-        self.config.database = store.config()?;
+        self.config.use_database(store.config()?);
         self.check_uuid(&store)?;
         Ok(store)
     }
@@ -398,6 +398,14 @@ impl<'a> Items<'a> {
         }
         .map_err(write_error)
     }
+    /// A message ID. As text it is a query term, quoted if need be, because
+    /// people pass these lines to `tag`, and the sender chose the ID.
+    fn id(&mut self, mid: &str) -> Result<()> {
+        match self.style {
+            Style::Structured(_) => self.item("", mid.as_bytes()),
+            _ => self.item("", query::id_term(mid).as_bytes()),
+        }
+    }
     fn finish(self) -> Result<()> {
         self.list
             .map_or(Ok(()), ListWriter::finish)
@@ -419,7 +427,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     ];
     let o = Options::parse(args, &takes, &[])?;
     infix_only(&o)?;
-    if o.rest.is_empty() {
+    if o.rest.iter().all(|w| w.as_bytes().trim_ascii().is_empty()) {
         return Err(Error::msg(
             "Error: notmuchmore search requires at least one search term.",
         ));
@@ -431,7 +439,8 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         ("sexp", Style::Structured(Format::Sexp)),
     ];
     let style = o.choice("format", &styles, Style::Text)?;
-    match o.number("format-version")? {
+    let version = o.number("format-version")?;
+    match version {
         Some(v) if v < 1 => return Ok(20),
         Some(v) if v > 5 => {
             eprintln!("Error: format version {v} is newer than this program knows (5).");
@@ -481,7 +490,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                 if let Style::Structured(f) = style {
                     let mut list = ListWriter::new(out, f);
                     search.summaries(window, separators, |s| {
-                        list.item(&s.value()).map_err(write_error)
+                        list.item(&s.value(version != Some(1))).map_err(write_error)
                     })?;
                     return list.finish().map_err(write_error);
                 }
@@ -499,11 +508,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                         Some(n) => notmuchmore::store::files_of(c, id)?.len() >= n,
                         None => true,
                     };
-                    if enough {
-                        items.item("id:", mid.as_bytes())
-                    } else {
-                        Ok(())
-                    }
+                    if enough { items.id(&mid) } else { Ok(()) }
                 })?,
                 "files" => search.files(window, duplicate, |f: FilePath| {
                     items.item("", f.under(&root).as_os_str().as_bytes())
@@ -765,7 +770,7 @@ fn cmd_config(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                 .map_err(write_error)
         })?,
         ["set", "--database", key, ..] => {
-            Config::check_key(key)?;
+            Config::check_database_key(key)?;
             let value = Config::encode(&words[3..]).unwrap_or_default();
             ctx.open()?.write(|tx| tx.set_config(key, &value))?;
         }

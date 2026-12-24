@@ -225,7 +225,7 @@ pub struct Config {
     file: Option<KeyFile>,
     path: Option<PathBuf>,
     /// Settings stored in the database, below the file in precedence.
-    pub database: BTreeMap<String, String>,
+    database: BTreeMap<String, String>,
     env: Env,
 }
 
@@ -408,6 +408,25 @@ impl Config {
         }
     }
 
+    /// Checks that a key can be stored in the database. Settings that say where
+    /// things are belong in the file: a dump is data, possibly someone else's,
+    /// and must not be able to choose which hooks run.
+    pub fn check_database_key(key: &str) -> Result<()> {
+        Self::check_key(key)?;
+        if key.starts_with("database.") {
+            return Err(Error::msg(format!(
+                "Error: {key} can only be set in the config file"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Uses the settings stored in the database, below those of the file.
+    pub fn use_database(&mut self, mut stored: BTreeMap<String, String>) {
+        stored.retain(|k, _| Self::check_database_key(k).is_ok());
+        self.database = stored;
+    }
+
     /// Sets a key in the file, or removes it if `values` is empty, and saves.
     pub fn set(&mut self, key: &str, values: &[String]) -> Result<()> {
         Self::check_key(key)?;
@@ -430,12 +449,7 @@ impl Config {
                 Ok(self.env.home()?.join(p))
             }
         };
-        let configured = |k: &str| {
-            self.file_value(k)
-                .or(self.database.get(k).map(String::as_str))
-                .map(unescape)
-                .filter(|v| !v.is_empty())
-        };
+        let configured = |k: &str| self.file_value(k).map(unescape).filter(|v| !v.is_empty());
         let xdg = || {
             let base = self
                 .env
@@ -546,23 +560,39 @@ pub fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut name = target.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".tmp{}", std::process::id()));
-    let tmp = dir.join(name);
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+    let failed = |e| Error::Io(target.clone(), e);
+    let (tmp, mut file) = new_file(dir, target.file_name().unwrap_or_default()).map_err(failed)?;
+    let mut write = || -> std::io::Result<()> {
         if let Ok(meta) = std::fs::metadata(&target) {
-            f.set_permissions(meta.permissions())?;
+            file.set_permissions(meta.permissions())?;
         }
-        f.write_all(data)?;
-        f.sync_all()?;
+        file.write_all(data)?;
+        file.sync_all()?;
         std::fs::rename(&tmp, &target)?;
         std::fs::File::open(dir)?.sync_all()
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        Error::Io(target.clone(), e)
+        failed(e)
     })
+}
+
+/// Creates a private file that did not exist, so that nobody who can write to
+/// a shared directory can prepare a link or a readable file in its place.
+fn new_file(dir: &Path, name: &OsStr) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let pid = std::process::id();
+    let mut n = 0;
+    loop {
+        let mut tmp = name.to_owned();
+        tmp.push(format!(".tmp{pid}.{n}"));
+        let tmp = dir.join(tmp);
+        let mut options = std::fs::OpenOptions::new();
+        match options.write(true).create_new(true).mode(0o600).open(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            r => return Ok((tmp, r?)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -738,5 +768,37 @@ mod tests {
             h.write(".notmuch-config", bad);
             assert!(h.load(&[]).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn database_settings_cannot_move_things() {
+        let h = Home::new();
+        h.write(".notmuch-config", "[database]\npath=Mail\n");
+        let mut c = h.load(&[]).unwrap();
+        let before = c.paths().unwrap().hook_dir;
+        c.use_database(BTreeMap::from([
+            ("database.hook_dir".into(), "/evil".into()),
+            ("query.x".into(), "tag:x".into()),
+        ]));
+        assert_eq!(c.paths().unwrap().hook_dir, before);
+        assert_ne!(c.get("database.hook_dir").unwrap(), "/evil");
+        assert_eq!(c.get("query.x").unwrap(), "tag:x");
+        assert!(Config::check_database_key("database.hook_dir").is_err());
+    }
+
+    #[test]
+    fn atomic_write_is_private_and_ignores_planted_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Home::new();
+        let victim = h.write("victim", "keep");
+        let planted = h.p(&format!("out.tmp{}.0", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        write_atomically(&h.p("out"), b"secret").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let mode = |p: &str| std::fs::metadata(h.p(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("out"), 0o600);
+        std::fs::set_permissions(h.p("out"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomically(&h.p("out"), b"again").unwrap();
+        assert_eq!(mode("out"), 0o644);
     }
 }

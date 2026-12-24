@@ -323,10 +323,15 @@ impl<'a> Search<'a> {
             authors.push_str(&other.join(between));
         }
         let mut hits = rows.iter().filter(|r| r.matched);
-        let first = if self.oldest_first {
+        let first: Option<&Row> = if self.oldest_first {
             hits.next()
         } else {
-            hits.next_back()
+            // Of several with the latest date, the one added first.
+            let last = hits.next_back();
+            last.and_then(|l| {
+                rows.iter()
+                    .find(|r| r.matched && r.timestamp == l.timestamp)
+            })
         };
         let first = first.or(if self.oldest_first {
             rows.first()
@@ -389,9 +394,16 @@ impl<'a> Search<'a> {
     }
 }
 
+/// Removes one reply prefix, as mail programs write it in a few languages.
 fn strip_re(subject: &str) -> &str {
-    match subject.get(..4) {
-        Some(p) if p.eq_ignore_ascii_case("re: ") => &subject[4..],
+    match subject.split_at_checked(4) {
+        Some((p, rest))
+            if ["re: ", "aw: ", "sv: ", "vs: "]
+                .iter()
+                .any(|r| p.eq_ignore_ascii_case(r)) =>
+        {
+            rest
+        }
         _ => subject,
     }
 }
@@ -452,12 +464,13 @@ impl Summary {
         )
     }
 
-    pub fn value(&self) -> Value {
+    /// `with_query` is off for the oldest output format, which lacked it.
+    pub fn value(&self, with_query: bool) -> Value {
         let query = |ids: &[String]| match ids {
             [] => Value::Null,
             _ => Value::Str(ids.iter().map(|i| id_term(i)).collect::<Vec<_>>().join(" ")),
         };
-        Value::Map(vec![
+        let mut entries = vec![
             ("thread", Value::Str(thread_name(self.thread))),
             ("timestamp", Value::Int(self.timestamp)),
             (
@@ -476,7 +489,11 @@ impl Summary {
                 "tags",
                 Value::List(self.tags.iter().map(|t| t.as_str().into()).collect()),
             ),
-        ])
+        ];
+        if !with_query {
+            entries.retain(|(k, _)| *k != "query");
+        }
+        Value::Map(entries)
     }
 }
 
@@ -722,5 +739,16 @@ mod tests {
         assert_eq!(sanitize("a\tb\nc\x1b[1m"), "a b c?[1m");
         assert_eq!(strip_re("Re: Re: x"), "Re: x");
         assert_eq!(strip_re("été"), "été");
+        assert_eq!(strip_re("AW: x"), "x");
+        assert_eq!(strip_re("Fwd: x"), "Fwd: x");
+    }
+
+    #[test]
+    fn same_date_shows_the_first_added() {
+        let (_d, s) = store(&[
+            ("a", "", 1, "A <a@x>", "first", "", "m", ""),
+            ("b", "<a@x>", 1, "B <b@x>", "second", "", "m", ""),
+        ]);
+        assert!(lines(&s, "*", Exclude::False, Window::default())[0].contains("; first ("));
     }
 }

@@ -113,7 +113,14 @@ fn strip_mbox(raw: &[u8]) -> Option<&[u8]> {
 }
 
 fn decode_text(value: &[u8]) -> String {
-    let parsed = HeaderForm::Text.parse(value);
+    // Unfolding removes only the line break (RFC 5322); mail-parser would also
+    // drop the blanks after it.
+    let line: Vec<u8> = value
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect();
+    let parsed = HeaderForm::Text.parse(&line);
     parsed
         .value()
         .as_text()
@@ -126,13 +133,25 @@ fn decode_text(value: &[u8]) -> String {
 fn addresses(value: &[u8]) -> Vec<(String, String)> {
     let parsed = HeaderForm::Addresses.parse(value);
     let owned = |s: Option<&str>| s.unwrap_or_default().trim().to_owned();
-    parsed
+    let mut out: Vec<(String, String)> = Vec::new();
+    for m in parsed
         .value()
         .as_address()
         .into_iter()
         .flat_map(|list| list.mailboxes())
-        .map(|m| (owned(m.name()), owned(m.address())))
-        .collect()
+    {
+        let (mut name, address) = (owned(m.name()), owned(m.address()));
+        // `Doe, Jane <j@x>` without quotes is one person, not two.
+        if !name.is_empty() && !address.is_empty() {
+            while let Some((n, a)) =
+                out.pop_if(|(n, a)| n.is_empty() != a.is_empty() && !a.contains('@'))
+            {
+                name = format!("{n}{a}, {name}");
+            }
+        }
+        out.push((name, address));
+    }
+    out
 }
 
 /// Sender name for display. Turns `Doe, Jane` around when the address agrees.
@@ -143,9 +162,9 @@ fn author(name: &str, address: &str) -> String {
     if let Some((last, first)) = name.split_once(',') {
         let (first, last) = (first.trim(), last.trim());
         let swapped = format!("{first} {last}");
-        let squash = |s: &str| s.to_lowercase().replace([' ', '.', '_', '-'], ".");
-        let user = address.split('@').next().unwrap_or_default();
-        if !first.is_empty() && !last.is_empty() && squash(&swapped) == squash(user) {
+        let user = address.split('@').next().unwrap_or_default().to_lowercase();
+        if !first.is_empty() && !last.is_empty() && swapped.to_lowercase().replace(' ', ".") == user
+        {
             return swapped;
         }
     }
@@ -184,9 +203,12 @@ impl Walker<'_> {
         self.add(MIMETYPE, &mime);
         self.doc.signed |= mime == "multipart/signed";
         self.doc.encrypted |= mime == "multipart/encrypted";
-        let attachment = part
-            .content_disposition()
-            .is_some_and(|d| d.is_attachment());
+        // The signature of signed mail is not something the sender attached.
+        let signature = self.doc.signed && mime.ends_with("-signature");
+        let attachment = !signature
+            && part
+                .content_disposition()
+                .is_some_and(|d| d.is_attachment());
         if attachment {
             self.doc.attachment = true;
             if let Some(name) = part.attachment_name() {
@@ -500,5 +522,60 @@ mod tests {
         );
         assert_eq!(d.parent.as_deref(), Some("p@x"));
         assert_eq!(col(&d, BODY), "hi");
+    }
+
+    #[test]
+    fn folded_text_keeps_its_blanks() {
+        for (raw, want) in [
+            ("Fold\n  two", "Fold  two"),
+            ("Tab\r\n\tx  y", "Tab\tx  y"),
+            ("=?utf-8?q?a?=\n =?utf-8?q?b?=  c", "ab  c"),
+            ("end \n  ", "end"),
+        ] {
+            assert_eq!(decode_text(raw.as_bytes()), want, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn author_names_as_observed() {
+        for (from, want) in [
+            ("\"Doe, Jane\" <Jane.Doe@x>", "Jane Doe"),
+            ("\"Doe, Jane A\" <jane.a.doe@x>", "Jane A Doe"),
+            ("\"Doe, Jane\" <jane_doe@x>", "Doe, Jane"),
+            ("\"Doe, Jane\" <doe.jane@x>", "Doe, Jane"),
+            ("Doe, Jane <jane.doe@x>", "Jane Doe"),
+            ("Doe, Jane <jdoe@x>", "Doe, Jane"),
+            (
+                "Williams III, Bill </O=ENRON/CN=BWILLIA5>",
+                "Williams III, Bill",
+            ),
+            ("A <a@x>, B <b@x>", "A"),
+            ("a@x, B <b@x>", "a@x"),
+        ] {
+            let d = parse(
+                format!("From: {from}\nSubject: s\n\nx").as_bytes(),
+                &IndexConfig::default(),
+                &mut Tokenizer::new(),
+            );
+            assert_eq!(d.unwrap().author, want, "{from}");
+        }
+    }
+
+    #[test]
+    fn a_signature_is_not_an_attachment() {
+        let mail = |outer: &str| {
+            let raw = format!(
+                "From: a@x\nContent-Type: multipart/{outer}; boundary=B\n\n--B\n\nhi\n--B\nContent-Type: application/pgp-signature\nContent-Disposition: attachment; filename=signature.asc\n\nsig\n--B--\n"
+            );
+            let d = parse(
+                raw.as_bytes(),
+                &IndexConfig::default(),
+                &mut Tokenizer::new(),
+            )
+            .unwrap();
+            (d.signed, d.attachment)
+        };
+        assert_eq!(mail("signed"), (true, false));
+        assert_eq!(mail("mixed"), (false, true));
     }
 }

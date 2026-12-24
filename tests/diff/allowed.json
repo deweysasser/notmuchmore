@@ -1,0 +1,6 @@
+[
+  {"command": "-- -tag:inbox$", "why": "notmuch ignores a leading '-' and returns the opposite of what was asked (QRY-18)"},
+  {"command": "-- (subject:run|from:smiths)$", "why": "Q1: from: and subject: match by stem, as documented"},
+  {"command": "--output=files --duplicate=2 \\*$", "why": "which file counts as the second is not defined"},
+  {"command": "^count sorcerer$", "why": "Q3: words of a removed copy no longer match"}
+]

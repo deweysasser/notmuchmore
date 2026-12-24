@@ -1,6 +1,7 @@
 //! Backing up and restoring tags, properties and settings (§11.8). The format
 //! is notmuch's, and is how users move between the two programs.
 
+use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::query::{self, Node, id_term};
 use crate::search::{Exclude, Search};
@@ -126,18 +127,10 @@ fn write_message(
     include: Include,
     out: &mut dyn Write,
 ) -> Result<()> {
-    if include.properties {
-        let mut q =
-            c.prepare_cached("SELECT key, value FROM property WHERE msg = ? ORDER BY key, value")?;
-        let mut line = String::new();
-        let mut rows = q.query([id])?;
-        while let Some(r) = rows.next()? {
-            let (k, v): (String, String) = (r.get(0)?, r.get(1)?);
-            line += &format!(" {}={}", encode_key(&k), encode(v.as_bytes()));
-        }
-        if !line.is_empty() {
-            writeln!(out, "#= {}{line}", encode(mid.as_bytes())).map_err(io_error)?;
-        }
+    if format == Format::Sup && mid.starts_with('#') {
+        // It would read back as a comment or a setting.
+        eprintln!("Warning: the sup format cannot hold message {mid} (skipping)");
+        return Ok(());
     }
     if include.tags {
         let tags = tags_of(c, id)?;
@@ -153,6 +146,19 @@ fn write_message(
                     .map_err(io_error)?;
                 out.write_all(b")\n").map_err(io_error)?;
             }
+        }
+    }
+    if include.properties {
+        let mut q =
+            c.prepare_cached("SELECT key, value FROM property WHERE msg = ? ORDER BY key, value")?;
+        let mut line = String::new();
+        let mut rows = q.query([id])?;
+        while let Some(r) = rows.next()? {
+            let (k, v): (String, String) = (r.get(0)?, r.get(1)?);
+            line += &format!(" {}={}", encode_key(&k), encode(v.as_bytes()));
+        }
+        if !line.is_empty() {
+            writeln!(out, "#= {}{line}", encode(mid.as_bytes())).map_err(io_error)?;
         }
     }
     Ok(())
@@ -185,7 +191,10 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
     let parsed = read(input, o)?;
     store.write(|tx| {
         for (k, v) in &parsed.config {
-            tx.set_config(k, v)?;
+            match Config::check_database_key(k) {
+                Ok(()) => tx.set_config(k, v)?,
+                Err(e) => eprintln!("Warning: {e} (skipping)"),
+            }
         }
         // Several lines may name one message; all of them count.
         let mut seen = HashMap::new();
@@ -381,8 +390,8 @@ mod tests {
 #@ query.name from%3abob
  -- id:\"a b\"
 +flagged +n%20w +%ff%0a -- id:\"q\"\"u)ote@x\"
-#= z@x k=v%20w k=v2
 +inbox -- id:z@x
+#= z@x k=v%20w k=v2
 ";
 
     #[test]
@@ -435,7 +444,7 @@ mod tests {
         .unwrap();
         let out = dumped(&s, Format::BatchTag);
         assert!(
-            out.contains(&format!("#= {legacy} k=v\n+old -- id:{legacy}\n")),
+            out.contains(&format!("+old -- id:{legacy}\n#= {legacy} k=v\n")),
             "{out}"
         );
         load(&mut s, format!("+new -- id:{long}\n"), false).unwrap();
@@ -450,5 +459,19 @@ mod tests {
         load(&mut s, "#notmuch-dump batch-tag:1\n+v1 -- id:a@x\n", false).unwrap();
         assert!(dumped(&s, Format::BatchTag).contains("+v1"));
         assert!(Include::parse(&["bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn mail_and_dumps_cannot_plant_settings() {
+        let id = "#@ database.hook_dir /evil";
+        let (_d, mut s) = store(&[id]);
+        let text = dumped(&s, Format::Sup);
+        assert!(!text.contains("hook_dir"), "{text}");
+        assert!(dumped(&s, Format::BatchTag).contains("id:\"#@ database"));
+        load(&mut s, "#@ database.hook_dir /evil\n#@ query.ok x\n", false).unwrap();
+        assert_eq!(
+            s.config().unwrap().into_keys().collect::<Vec<_>>(),
+            ["query.ok"]
+        );
     }
 }

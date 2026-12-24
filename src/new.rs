@@ -178,7 +178,7 @@ pub fn run(
     }
     let first = !Store::exists(&paths.index_dir);
     let mut store = Store::create(&paths.index_dir)?;
-    config.database = store.config()?;
+    config.use_database(store.config()?);
     let ignore = scan::Ignore::new(&config.list("new.ignore"))?;
     let mut job = Job {
         root: paths.mail_root,

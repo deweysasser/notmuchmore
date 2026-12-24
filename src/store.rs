@@ -128,8 +128,20 @@ fn folder_of(dir: &[u8]) -> &[u8] {
 }
 
 impl Store {
+    /// Whether there is an index to open. A file without tables is not one:
+    /// its creation was cut short, and [`Store::create`] can finish it.
     pub fn exists(dir: &Path) -> bool {
+        // On any other trouble say yes, so that opening it reports the cause.
         dir.join(FILE_NAME).is_file()
+            && Self::connect(dir).map_or(true, |s| s.has_tables().unwrap_or(true))
+    }
+
+    fn has_tables(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'meta')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// Opens the index, creating it if needed.
@@ -152,12 +164,7 @@ impl Store {
             .at(&path)?;
         let mut store = Self::connect(dir)?;
         let _guard = store.lock.acquire()?;
-        let known: bool = store.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'meta')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !known {
+        if !store.has_tables()? {
             store
                 .conn
                 .execute_batch("PRAGMA page_size = 8192; PRAGMA journal_mode = WAL;")?;
@@ -186,13 +193,19 @@ impl Store {
 
     /// Opens an existing index.
     pub fn open(dir: &Path) -> Result<Self> {
-        if !Self::exists(dir) {
-            return Err(Error::msg(format!(
+        let missing = || {
+            Error::msg(format!(
                 "Error: no database in {}. Run 'notmuchmore new' to create one.",
                 dir.display()
-            )));
+            ))
+        };
+        if !dir.join(FILE_NAME).is_file() {
+            return Err(missing());
         }
         let store = Self::connect(dir)?;
+        if !store.has_tables()? {
+            return Err(missing());
+        }
         store.check_version()?;
         Ok(store)
     }
@@ -907,6 +920,17 @@ pub(crate) mod tests {
         assert_eq!(find(&d.legacy.unwrap()), Some(id));
         assert_eq!(find("ghost"), None);
         assert!(Store::open(dir.path()).is_err());
+        assert!(
+            !dir.path().join("lock.next").exists(),
+            "opening creates nothing"
+        );
+        // `new` was killed after creating the file, before the first commit.
+        std::fs::write(dir.path().join(FILE_NAME), "").unwrap();
+        assert!(!Store::exists(dir.path()));
+        let e = Store::open(dir.path()).err().unwrap().to_string();
+        assert!(e.contains("no database"), "{e}");
+        Store::create(dir.path()).unwrap();
+        assert!(Store::exists(dir.path()) && Store::open(dir.path()).is_ok());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(dir.path().join("idx"))

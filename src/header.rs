@@ -108,63 +108,68 @@ fn skip_comments(mut v: &[u8]) -> &[u8] {
     }
 }
 
+/// Removes blanks. Of two in a row the second is kept, as notmuch does.
 fn without_space(v: &[u8]) -> String {
-    let kept: Vec<u8> = v
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let mut kept = Vec::with_capacity(v.len());
+    let mut v = v.iter();
+    while let Some(&b) = v.next() {
+        if matches!(b, b' ' | b'\t') {
+            kept.extend(v.next());
+        } else {
+            kept.push(b);
+        }
+    }
     String::from_utf8_lossy(&kept).into_owned()
 }
 
-/// The ID in a Message-ID field, or `None` if it is empty. The odd cases
-/// follow notmuch, as observed, so that its tags still find their messages.
-pub fn parse_message_id(value: &[u8]) -> Option<String> {
-    let v = skip_comments(value).trim_ascii_end();
-    let id = match v.strip_prefix(b"<") {
-        None => {
-            let line: Vec<u8> = v
-                .iter()
-                .copied()
-                .filter(|b| !matches!(b, b'\r' | b'\n'))
-                .collect();
-            String::from_utf8_lossy(&line).into_owned()
-        }
-        Some(rest) => match rest.iter().position(|&b| b == b'>') {
-            None => without_space(rest),
-            Some(end) => {
-                let inner = without_space(&rest[..end]);
-                if inner.contains('@') || inner.starts_with('<') {
-                    inner
-                } else {
-                    without_space(v)
-                }
-            }
-        },
+/// Finds the next `<id>` and returns it with the text after it. The text is
+/// `None` when there is nothing left. An ID that never ends runs to the end
+/// of the field; one of a single byte is not an ID.
+fn next_id(v: &[u8]) -> (Option<String>, Option<&[u8]>) {
+    let v = skip_comments(v);
+    let Some(start) = v.iter().position(|&b| b == b'<') else {
+        return (None, None);
     };
-    (!id.is_empty()).then_some(id)
+    let v = skip_comments(&v[start + 1..]);
+    let (id, rest) = match v.iter().position(|&b| b == b'>') {
+        Some(end) if end > 1 => (Some(&v[..end]), Some(&v[end + 1..])),
+        Some(end) => (None, Some(&v[end + 1..])),
+        None => (Some(v).filter(|v| !v.is_empty()), None),
+    };
+    (id.map(without_space).filter(|id| !id.is_empty()), rest)
+}
+
+fn unfold(value: &[u8]) -> Vec<u8> {
+    value
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect()
+}
+
+/// The ID in a Message-ID field, or `None` if it is empty. The odd cases
+/// follow notmuch, as observed on thousands of random values, so that its
+/// tags still find their messages.
+pub fn parse_message_id(value: &[u8]) -> Option<String> {
+    let line = unfold(value);
+    let line = line.trim_ascii();
+    next_id(line)
+        .0
+        .or_else(|| Some(String::from_utf8_lossy(line).into_owned()).filter(|v| !v.is_empty()))
 }
 
 /// The IDs in a References or In-Reply-To field. Only bracketed IDs count.
 /// Keeps the last [`MAX_REFERENCES`], since those are the closest ancestors.
 pub fn parse_references(value: &[u8]) -> Vec<String> {
+    let line = unfold(value);
+    let mut rest = Some(line.trim_ascii());
     let mut ids = Vec::new();
-    let mut rest = value;
-    loop {
-        rest = skip_comments(rest);
-        match rest.first() {
-            None => return ids.split_off(ids.len().saturating_sub(MAX_REFERENCES)),
-            Some(b'<') => {
-                let end = rest.iter().position(|&b| b == b'>').unwrap_or(rest.len());
-                let id = without_space(&rest[1..end]);
-                if !id.is_empty() {
-                    ids.push(id);
-                }
-                rest = rest.get(end + 1..).unwrap_or_default();
-            }
-            Some(_) => rest = &rest[1..],
-        }
+    while let Some(v) = rest {
+        let (id, after) = next_id(v);
+        ids.extend(id);
+        rest = after;
     }
+    ids.split_off(ids.len().saturating_sub(MAX_REFERENCES))
 }
 
 /// Whether an In-Reply-To value is exactly one well-formed `<id>` (THR-7).
@@ -221,6 +226,20 @@ mod tests {
             ("<<s>@t>", "<s"),
             ("<v>", "<v>"),
             ("<w@x>.junk", "w@x"),
+            ("<abcd>", "abcd"),
+            ("<a.b>", "a.b"),
+            ("<\u{e9}>", "\u{e9}"),
+            ("<1 >", "1"),
+            ("<@>", "<@>"),
+            ("<:", ":"),
+            ("<", "<"),
+            ("junk <a@b> more", "a@b"),
+            (",@<acd@x]", "acd@x]"),
+            ("x](;<a)b", "a)b"),
+            ("()(<a@b>", "()(<a@b>"),
+            ("<(c)a@b>", "a@b"),
+            ("<(>(.@b>]>", "<(>(.@b>]>"),
+            ("<.\n \t@b>", ".\t@b"),
         ] {
             assert_eq!(
                 parse_message_id(value.as_bytes()).as_deref(),
@@ -229,7 +248,10 @@ mod tests {
             );
         }
         assert_eq!(parse_message_id(b" \r\n"), None);
-        assert_eq!(parse_message_id(b"((unclosed"), None);
+        assert_eq!(
+            parse_message_id(b"((unclosed").as_deref(),
+            Some("((unclosed")
+        );
     }
 
     #[test]
