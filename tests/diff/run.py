@@ -70,6 +70,13 @@ def build(root):
       'Content-Disposition: attachment; filename="notes.txt"', "", "attachedtextword", "--B",
       "Content-Type: message/rfc822", "", "From: inner@example.com", "Subject: innersubj", "Message-ID: <inner@x>", "",
       "innerbody", "--B--")
+    for i, how in enumerate(("attachment; filename=fwd.eml", "inline")):
+        m("fwd/%d" % i, alice, me, "Subject: forwarded", dt % 7, "Message-ID: <fwd%d@x>" % i,
+          "Content-Type: multipart/mixed; boundary=B", "", "--B", "", "see below", "--B", "Content-Type: message/rfc822",
+          "Content-Disposition: " + how, "", "From: deep@example.com", "Subject: deepsubj", "", "deeptext", "--B--")
+    m("enc/2", alice, me, "Subject: signed", dt % 8, "Message-ID: <signed@x>",
+      "Content-Type: multipart/signed; boundary=B; protocol=\"application/pgp-signature\"", "", "--B", "", "signedtext", "--B",
+      "Content-Type: application/pgp-signature", "Content-Disposition: attachment; filename=signature.asc", "", "sig", "--B--")
     m("enc/1", b"From: =?iso-8859-1?q?J=F6rg?= <j@x>", "Subject: charset", "Message-ID: <cs@x>",
       "Content-Type: text/plain; charset=iso-8859-1", "", b"caf\xe9 \x93smart\x94")
     ids = ["<a b@x>", "<<c@x>", "<d@x>>", "e@x", "f@x (comment)", "(c1) <g@x>", '"q"@x', "<h1@x> <i@x>", "<>", "<j",
@@ -108,7 +115,8 @@ QUERIES = [
     "wizard and not tag:flagged", "wizard not tag:flagged", "(tag:flagged or orphan) and from:carol", "(tag:flagged", "tag:flagged)",
     "tag:a or", "*  and tag:inbox", "foo:bar", "a1@x", "example.com", "", "AND", "tag:inbox AND NOT from:alice",
     "from:alice from:bob", "from:alice or from:bob and subject:attach", "property:a=b", "subject:café", "-tag:inbox",
-    "subject:run", "from:smiths", 'subject:"(plans detailed)"', "tag:deleted", "idbody3", "don't",
+    "subject:run", "from:smiths", 'subject:"(plans detailed)"', "tag:deleted", "idbody3", "don't", "deeptext", "deepsubj",
+    "attachment:fwd.eml", "attachment:signature.asc", "tag:attachment", "tag:signed", "signedtext",
 ]
 
 

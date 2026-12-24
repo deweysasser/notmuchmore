@@ -4,7 +4,6 @@
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::query::{self, Node, id_term};
-use crate::search::{Exclude, Search};
 use crate::store::{Store, Tag, find, tags_of};
 use crate::tagop::{self, Change, TagOp, decode, encode};
 use rusqlite::Connection;
@@ -102,9 +101,8 @@ pub fn dump(
         if !include.properties && !include.tags {
             return Ok(());
         }
-        let search = Search::new(c, node, Exclude::False, &[]);
         let mut messages: Vec<(String, i64)> = Vec::new();
-        for id in search.message_ids()? {
+        for id in node.matches(c)?.iter() {
             // The name notmuch would use, so that it can restore this (DMP-7).
             let mid = c
                 .prepare_cached("SELECT ifnull(legacy, mid) FROM message WHERE id = ?")?

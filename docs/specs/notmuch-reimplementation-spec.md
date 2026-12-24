@@ -157,7 +157,11 @@ With no config file, commands fail: `Error: cannot load config file.`, exit 1. *
 
 ### 3.4 Precedence
 
-- **CFG-8** Any key may be stored in the file or in the database. The file
+- **CFG-14** `database.*` keys count only in the config file. `restore` and
+  `config set --database` refuse them, and stored ones are ignored. A dump is
+  data, perhaps someone else's, and must not choose which hooks run.
+  **[R, deviation]**
+- **CFG-8** Any other key may be stored in the file or in the database. The file
   overrides the database, which overrides built-in defaults. **[D]**
 
 ### 3.5 Keys
@@ -236,10 +240,17 @@ The logical schema is engine-independent. **[R, derived from D/O]**
 
 ### 4.1 Message-ID rules
 
-- **DAT-5** Strip `<` and `>`. IDs without brackets are accepted. Whitespace
-  inside the ID is removed (`<sp ace@x>` → `space@x`). **[O]**
-  Exact handling of malformed values is a table in the M1 plan, Task 2. Only IDs
-  in brackets count in `References` and `In-Reply-To`. **[O]**
+- **DAT-5** Reading an ID, observed on 5,206 random values with no difference
+  left (`tests/diff/idfuzz.py`). **[O]**
+  1. Drop CR and LF, cut the value at a NUL, and trim.
+  2. Skip leading `(comments)`. Take the text from the first `<` to the next
+     `>`, or to the end if there is none. Skip comments directly after `<`.
+  3. Remove blanks inside the ID (`<sp ace@x>` → `space@x`). Of two in a row
+     the second stays.
+  4. If there is no `<`, or `<…>` holds a single byte or nothing, the whole
+     value is the ID, brackets included.
+
+  `References` and `In-Reply-To` repeat steps 2 and 3. Only bracketed IDs count.
 - **DAT-11** If a file has several Message-ID headers, use the first. **[O, 2 of 2
   corpus files]** The `mail-parser` crate uses the last, and also differs on
   malformed IDs: 8 to 11 of 194,562 corpus messages got a different ID. Extract
@@ -317,6 +328,8 @@ these messages. **[R]**
 | `text/html` | Yes, with tags and attributes skipped | |
 | `Content-Disposition: attachment` | No, unless the type matches `index.as_text` | Filename indexed; adds tag `attachment` |
 | `inline` with filename | Yes | No `attachment` tag, filename not indexed |
+| `message/rfc822`, any disposition | Yes, and its parts by these same rules | Its own headers are not indexed, nor its filename; no tag for itself **[O]** |
+| Signature in `multipart/signed` | No | Not an attachment, whatever its disposition **[O]** |
 | `message/rfc822` | Inner body yes, **inner subject no** | |
 | `multipart/signed` | Signed content only | Adds tag `signed` |
 | `multipart/encrypted` | See §13 | Adds tag `encrypted` |
@@ -839,6 +852,9 @@ Writes a commented config file. **[D/O]**
 - **SRC-7** The `tags` shown are those of all messages in the thread, not just
   the matched ones, except under `--exclude=all`. **[O; the API docs say matched
   only]**
+- **SRC-14** In text output, quote message IDs as in DMP-2. notmuch prints them
+  raw **[O]**, so a sender could choose an ID that becomes a different query
+  when the line is passed to `tag`. **[R, deviation]**
 - **SRC-8** In text output, IDs are prefixed `thread:` and `id:`. In JSON/sexp
   they are bare. **[D/O]**
 - **SRC-9** `--duplicate=N`: for `files`, the Nth file of each message; for
@@ -977,7 +993,11 @@ lines and `#` lines are skipped.
 - **DMP-2** The message ID after `--` uses query quoting, not `%`: quote it if it
   has whitespace or `)` or starts with `"`, and double inner quotes. **[D]**
   Observed: `q"u)ote@x` → `id:"q""u)ote@x"`. **[O]**
-- **DMP-8** Messages are written in order of message ID. **[O]**
+- **DMP-8** Write messages in order of message ID, so that dumps compare well.
+  **[R, deviation]** notmuch writes them in the order they were added. A
+  message's `#=` line follows its tag line. **[O]**
+- **DMP-9** The `sup` format cannot hold an ID that starts with `#`, since it
+  would read back as a setting or comment. Skip it with a warning. **[R]**
 - **DMP-3** Messages without tags are included, with a leading space. **[O]**
 - **DMP-4** Dump from one consistent snapshot. notmuch takes the write lock
   **[D]**; a read snapshot is also fine **[R]**.

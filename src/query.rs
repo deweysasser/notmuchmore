@@ -1,19 +1,15 @@
-//! The infix query language (§8): text to AST, and AST to SQL.
+//! The infix query language (§8): from text to AST to matching messages.
 //!
 //! Anything this version cannot answer is an error. A silently wrong match is
 //! worst with `tag`, so in doubt a term matches nothing rather than everything.
 
-use crate::emit::{self, Format, Value};
 use crate::error::{Error, Result};
+use crate::set::Set;
 use crate::text::{self, Word};
-use rusqlite::Connection;
-use rusqlite::types::Value as Sql;
+use rusqlite::{Connection, OptionalExtension, ToSql};
 
 /// Nesting allowed in a query, so that parsing cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
-/// Below this many matches it is cheaper to find them all first than to
-/// check messages one by one in date order.
-const FEW: i64 = 2000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -520,23 +516,13 @@ pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
 
 /// Writes an ID as a query term that parses back to it (DMP-2).
 pub fn id_term(id: &str) -> String {
-    let quote = id.is_empty()
-        || id.starts_with('"')
-        || id.contains(|c: char| c.is_whitespace() || c == ')');
-    if quote {
+    // Quoting is not needed for all of these, but it is what notmuch does.
+    let odd = |c: char| c.is_whitespace() || c.is_control() || !c.is_ascii() || "()\"".contains(c);
+    if id.is_empty() || id.contains(odd) {
         format!("id:\"{}\"", id.replace('"', "\"\""))
     } else {
         format!("id:{id}")
     }
-}
-
-/// How SQL tests a message.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Plan {
-    /// Find all matches of each term first.
-    Sets,
-    /// Test each message on its own. Best when most messages match.
-    Probe,
 }
 
 impl Node {
@@ -551,152 +537,117 @@ impl Node {
         }
     }
 
-    /// Whether this is sure to match few messages, or needs sets anyway.
-    fn wants_sets(&self, c: &Connection) -> Result<bool> {
-        Ok(match self {
-            Node::Nothing | Node::Text(_) | Node::Ids(_) | Node::Thread(_) | Node::Property(..) => {
-                true
-            }
-            Node::Tag(t) => {
-                let n: i64 = c
-                    .prepare_cached(
-                        "SELECT count(*) FROM (SELECT 1 FROM tag
-                         WHERE tag = (SELECT id FROM tagname WHERE name = ?) LIMIT ?)",
-                    )?
-                    .query_row((t.as_bytes(), FEW), |r| r.get(0))?;
-                n < FEW
-            }
+    /// The messages that match. Each term is one scan of an index.
+    pub fn matches(&self, c: &Connection) -> Result<Set> {
+        let ids = |column: &str, from: &str, params: &[&dyn ToSql]| -> Result<Set> {
+            let mut q = c.prepare_cached(&format!("SELECT id_set({column}) FROM {from}"))?;
+            Ok(q.query_row(params, |r| r.get(0))?)
+        };
+        let all = || ids("id", "message INDEXED BY message_ts WHERE ghost = 0", &[]);
+        match self {
+            Node::All => all(),
+            Node::Nothing => Ok(Set::default()),
             Node::And(v) => {
-                for n in v {
-                    if n.wants_sets(c)? {
-                        return Ok(true);
+                // Tags last: when little is left by then, each message can be
+                // asked, instead of finding everything with that tag.
+                let (tags, others): (Vec<&Node>, Vec<&Node>) =
+                    v.iter().partition(|n| n.as_tag().is_some());
+                let mut all = others.into_iter().chain(tags);
+                let mut out = all.next().map_or(Ok(Set::default()), |n| n.matches(c))?;
+                for n in all {
+                    match n {
+                        _ if n.as_tag().is_some() && out.is_sparse() => {
+                            n.keep_tagged(c, &mut out)?
+                        }
+                        // Saves finding all messages first.
+                        Node::Not(n) => out.remove(&n.matches(c)?),
+                        n => out.and(&n.matches(c)?),
                     }
                 }
-                false
+                Ok(out)
             }
             Node::Or(v) => {
+                let mut out = Set::default();
                 for n in v {
-                    if !n.wants_sets(c)? {
-                        return Ok(n.has_text() || v.iter().any(Node::has_text));
-                    }
+                    out.or(&n.matches(c)?);
                 }
-                true
+                Ok(out)
             }
-            Node::Not(n) => n.has_text(),
-            Node::Xor(a, b) => a.has_text() || b.has_text(),
-            Node::All | Node::Path { .. } | Node::Folder(_) => false,
-        })
-    }
-
-    fn has_text(&self) -> bool {
-        match self {
-            Node::Text(_) => true,
-            Node::And(v) | Node::Or(v) => v.iter().any(Node::has_text),
-            Node::Not(n) => n.has_text(),
-            Node::Xor(a, b) => a.has_text() || b.has_text(),
-            _ => false,
-        }
-    }
-
-    pub fn plan(&self, c: &Connection) -> Result<Plan> {
-        Ok(if self.wants_sets(c)? {
-            Plan::Sets
-        } else {
-            Plan::Probe
-        })
-    }
-
-    /// Appends a condition on `m`, a row of `message`.
-    pub fn sql(&self, plan: Plan, sql: &mut String, params: &mut Vec<Sql>) {
-        // `source` yields matching message IDs in `column`.
-        let mut member = |column: &str, source: &str, values: Vec<Sql>| {
-            match plan {
-                Plan::Sets => sql.push_str(&format!("m.id IN (SELECT {column} {source})")),
-                Plan::Probe => {
-                    sql.push_str(&format!("EXISTS(SELECT 1 {source} AND {column} = m.id)"))
-                }
-            }
-            params.extend(values);
-        };
-        let blob = |s: &str| Sql::Blob(s.as_bytes().to_owned());
-        match self {
-            Node::All => sql.push('1'),
-            Node::Nothing => sql.push('0'),
-            Node::Text(t) => member(
-                "rowid",
-                "FROM fts WHERE fts MATCH ?",
-                vec![Sql::Text(t.fts())],
-            ),
-            Node::Tag(t) => {
-                let from = "FROM tag WHERE tag = (SELECT id FROM tagname WHERE name = ?)";
-                member("msg", from, vec![blob(t)]);
-            }
-            Node::Ids(ids) => {
-                // One parameter, however many IDs there are.
-                let list = Value::List(ids.iter().map(|i| i.as_str().into()).collect());
-                let mut json = Vec::new();
-                emit::write(&list, Format::Json, &mut json).expect("writing to memory");
-                sql.push_str("m.mid IN (SELECT value FROM json_each(?))");
-                params.push(Sql::Text(String::from_utf8(json).expect("JSON is UTF-8")));
-            }
-            Node::Thread(id) => {
-                sql.push_str("m.thread = ?");
-                params.push(Sql::Integer(*id));
-            }
-            Node::Path { dir, below: true } if dir.is_empty() => sql.push('1'),
-            Node::Path { dir, below } => {
-                let from = "FROM file JOIN dir ON dir.id = file.dir WHERE";
-                if *below {
-                    let within =
-                        format!("{from} (dir.path = ? OR (dir.path >= ? AND dir.path < ?))");
-                    member(
-                        "file.msg",
-                        &within,
-                        vec![
-                            blob(dir),
-                            blob(&format!("{dir}/")),
-                            blob(&format!("{dir}0")),
-                        ],
-                    );
-                } else {
-                    member("file.msg", &format!("{from} dir.path = ?"), vec![blob(dir)]);
-                }
-            }
-            Node::Folder(f) => {
-                member(
-                    "file.msg",
-                    "FROM file JOIN dir ON dir.id = file.dir WHERE dir.folder = ?",
-                    vec![blob(f)],
-                );
-            }
-            Node::Property(k, v) => {
-                let values = vec![Sql::Text(k.clone()), Sql::Text(v.clone())];
-                member("msg", "FROM property WHERE key = ? AND value = ?", values);
+            Node::Xor(a, b) => {
+                let mut out = a.matches(c)?;
+                out.xor(&b.matches(c)?);
+                Ok(out)
             }
             Node::Not(n) => {
-                sql.push_str("NOT ");
-                group(&[n], "", plan, sql, params);
+                let mut out = all()?;
+                out.remove(&n.matches(c)?);
+                Ok(out)
             }
-            Node::Xor(a, b) => group(&[a, b], " <> ", plan, sql, params),
-            Node::And(v) => group(&v.iter().collect::<Vec<_>>(), " AND ", plan, sql, params),
-            Node::Or(v) => group(&v.iter().collect::<Vec<_>>(), " OR ", plan, sql, params),
+            Node::Text(t) => ids("rowid", "fts WHERE fts MATCH ?", &[&t.fts()]),
+            Node::Tag(t) => ids(
+                "msg",
+                "tag WHERE tag = (SELECT id FROM tagname WHERE name = ?)",
+                &[&t.as_bytes()],
+            ),
+            Node::Ids(list) => {
+                let mut out = Set::default();
+                let mut q =
+                    c.prepare_cached("SELECT id FROM message WHERE mid = ? AND ghost = 0")?;
+                for mid in list {
+                    if let Some(id) = q.query_row([mid], |r| r.get(0)).optional()? {
+                        out.insert(id);
+                    }
+                }
+                Ok(out)
+            }
+            Node::Thread(id) => ids("id", "message WHERE thread = ? AND ghost = 0", &[id]),
+            Node::Path { dir, below: true } if dir.is_empty() => all(),
+            Node::Path { dir, below: true } => ids(
+                "file.msg",
+                "dir JOIN file ON file.dir = dir.id
+                 WHERE dir.path = ? OR (dir.path >= ? AND dir.path < ?)",
+                // `0` is the character after `/`.
+                &[
+                    &dir.as_bytes(),
+                    &format!("{dir}/").as_bytes(),
+                    &format!("{dir}0").as_bytes(),
+                ],
+            ),
+            Node::Path { dir, .. } => ids(
+                "file.msg",
+                "dir JOIN file ON file.dir = dir.id WHERE dir.path = ?",
+                &[&dir.as_bytes()],
+            ),
+            Node::Folder(f) => ids(
+                "file.msg",
+                "dir JOIN file ON file.dir = dir.id WHERE dir.folder = ?",
+                &[&f.as_bytes()],
+            ),
+            Node::Property(k, v) => ids("msg", "property WHERE key = ? AND value = ?", &[k, v]),
         }
     }
-}
 
-/// Joins conditions as a balanced tree, since SQLite limits nesting depth.
-fn group(nodes: &[&Node], op: &str, plan: Plan, sql: &mut String, params: &mut Vec<Sql>) {
-    sql.push('(');
-    match nodes {
-        [one] => one.sql(plan, sql, params),
-        _ => {
-            let (a, b) = nodes.split_at(nodes.len() / 2);
-            group(a, op, plan, sql, params);
-            sql.push_str(op);
-            group(b, op, plan, sql, params);
+    /// For `tag:x` and `not tag:x`: the tag, and whether to have it.
+    fn as_tag(&self) -> Option<(&str, bool)> {
+        match self {
+            Node::Tag(t) => Some((t, true)),
+            Node::Not(n) => n.as_tag().map(|(t, want)| (t, !want)),
+            _ => None,
         }
     }
-    sql.push(')');
+
+    /// The same as `and` with a tag, by asking about each message.
+    fn keep_tagged(&self, c: &Connection, set: &mut Set) -> Result<()> {
+        let Some((name, want)) = self.as_tag() else {
+            return Ok(());
+        };
+        let tag: Option<i64> = c
+            .prepare_cached("SELECT id FROM tagname WHERE name = ?")?
+            .query_row([name.as_bytes()], |r| r.get(0))
+            .optional()?;
+        let mut q = c.prepare_cached("SELECT 1 FROM tag WHERE tag = ? AND msg = ?")?;
+        set.try_retain(|msg| Ok(q.exists((tag, msg))? == want))
+    }
 }
 
 impl Text {
@@ -907,26 +858,5 @@ mod tests {
             assert_eq!(parse(&id_term(id), &[]).unwrap().node, want, "{id}");
         }
         assert_eq!(id_term("q\"u)ote@x"), "id:\"q\"\"u)ote@x\"");
-    }
-
-    #[test]
-    fn long_queries_compile() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE message(id, mid, thread)")
-            .unwrap();
-        let count = |q: &str| -> i64 {
-            let (mut sql, mut params) = (String::new(), Vec::new());
-            parse(q, &[])
-                .unwrap()
-                .node
-                .sql(Plan::Sets, &mut sql, &mut params);
-            let sql = format!("SELECT count(*) FROM message m WHERE {sql}");
-            c.query_row(&sql, rusqlite::params_from_iter(params), |r| r.get(0))
-                .unwrap()
-        };
-        let ids: String = (0..50_000).map(|i| format!("id:m{i} ")).collect();
-        assert_eq!(count(&ids), 0);
-        let threads: String = (0..5_000).map(|i| format!("thread:{i:016x} ")).collect();
-        assert_eq!(count(&threads), 0);
     }
 }

@@ -15,6 +15,7 @@ pub mod query;
 pub mod reldate;
 pub mod scan;
 pub mod search;
+pub mod set;
 pub mod store;
 pub mod tagop;
 pub mod text;

@@ -14,7 +14,7 @@ crossbeam-channel = "0.5"
 flate2 = "1"
 fts5-pretok = { path = "crates/fts5-pretok" }
 mail-parser = "1.0"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "functions"] }
 regex = "1"
 rustix = { version = "1", features = ["fs"] }
 rust-stemmers = "1.2"

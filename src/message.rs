@@ -143,9 +143,11 @@ fn addresses(value: &[u8]) -> Vec<(String, String)> {
         let (mut name, address) = (owned(m.name()), owned(m.address()));
         // `Doe, Jane <j@x>` without quotes is one person, not two.
         if !name.is_empty() && !address.is_empty() {
-            while let Some((n, a)) =
-                out.pop_if(|(n, a)| n.is_empty() != a.is_empty() && !a.contains('@'))
-            {
+            // Names have few commas. Without a limit, a list of thousands of
+            // bare words would take quadratic time.
+            for _ in 0..3 {
+                let part = out.pop_if(|(n, a)| n.is_empty() != a.is_empty() && !a.contains('@'));
+                let Some((n, a)) = part else { break };
                 name = format!("{n}{a}, {name}");
             }
         }
@@ -203,9 +205,11 @@ impl Walker<'_> {
         self.add(MIMETYPE, &mime);
         self.doc.signed |= mime == "multipart/signed";
         self.doc.encrypted |= mime == "multipart/encrypted";
-        // The signature of signed mail is not something the sender attached.
-        let signature = self.doc.signed && mime.ends_with("-signature");
-        let attachment = !signature
+        // The signature of signed mail is not something the sender attached. A
+        // forwarded message is text to search, whatever its disposition.
+        let ours = (self.doc.signed && mime.ends_with("-signature"))
+            || matches!(part.kind(), PartKind::Message(_));
+        let attachment = !ours
             && part
                 .content_disposition()
                 .is_some_and(|d| d.is_attachment());
@@ -577,5 +581,38 @@ mod tests {
         };
         assert_eq!(mail("signed"), (true, false));
         assert_eq!(mail("mixed"), (false, true));
+    }
+
+    #[test]
+    fn address_list_is_linear() {
+        let raw = format!("From: {} <a@x>\nSubject: s\n\nx", "word, ".repeat(150_000));
+        let start = std::time::Instant::now();
+        parse(
+            raw.as_bytes(),
+            &IndexConfig::default(),
+            &mut Tokenizer::new(),
+        )
+        .unwrap();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_forwarded_message_is_searched_even_as_attachment() {
+        let raw = "From: a@x\nContent-Type: multipart/mixed; boundary=B\n\n--B\n\nhi\n--B\nContent-Type: message/rfc822\nContent-Disposition: attachment; filename=f.eml\n\nFrom: i@x\nSubject: s\nContent-Type: multipart/mixed; boundary=C\n\n--C\n\ninnertext\n--C\nContent-Type: application/pdf\nContent-Disposition: attachment; filename=inner.pdf\n\nx\n--C--\n--B--\n";
+        let with = |raw: &str| {
+            let d = parse(
+                raw.as_bytes(),
+                &IndexConfig::default(),
+                &mut Tokenizer::new(),
+            )
+            .unwrap();
+            assert!(d.columns[BODY].contains("innertext"));
+            d.attachment
+        };
+        assert!(with(raw), "the inner message has an attachment");
+        assert!(!with(&raw.replace(
+            "Disposition: attachment; filename=inner.pdf",
+            "Disposition: inline"
+        )));
     }
 }

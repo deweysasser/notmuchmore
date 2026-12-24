@@ -68,7 +68,9 @@ impl<'a> Fields<'a> {
         self.fields
             .iter()
             .filter(move |(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))
-            .map(|(_, v)| *v)
+            // A NUL ends the value, as in notmuch. It must not reach an ID,
+            // where it would split one entry of `--format=text0` in two.
+            .map(|(_, v)| v.split(|b| *b == 0).next().unwrap_or_default())
     }
 
     /// A file is mail if From, To or Subject says something.
@@ -316,5 +318,15 @@ mod tests {
                 && !mail("From:\nSubject: \nMessage-ID: <a@x>\n")
                 && !mail("Date: now\n")
         );
+    }
+
+    #[test]
+    fn nul_ends_a_value() {
+        let f = Fields::read(b"From: a@b\nMessage-ID: <a\0b@x>\nSubject: \0x\n\nhi").unwrap();
+        assert_eq!(
+            parse_message_id(f.first("Message-ID").unwrap()).unwrap(),
+            "a"
+        );
+        assert_eq!(f.first("Subject"), Some(&b" "[..]));
     }
 }

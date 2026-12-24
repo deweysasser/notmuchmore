@@ -20,7 +20,9 @@ const FILE_NAME: &str = "notmuchmore.db";
 const SCHEMA_VERSION: i64 = 1;
 
 /// `message.ghost`: referenced but never seen. `file.id` order is file order
-/// (IDX-16). `ref.ord` keeps References order, for finding ancestors.
+/// (IDX-16). Tags, files, properties and words belong to real messages only.
+/// `message_ts` and `file_dir` hold all that searching needs, since reading
+/// the wide `message` rows is what takes time. `ref.ord` keeps References order, for finding ancestors.
 const SCHEMA: &str = "
 CREATE TABLE meta(key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 CREATE TABLE config(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -30,7 +32,7 @@ CREATE TABLE message(
     author TEXT NOT NULL DEFAULT '', subject TEXT NOT NULL DEFAULT '',
     lastmod INTEGER NOT NULL DEFAULT 0, parent INTEGER);
 CREATE INDEX message_thread ON message(thread);
-CREATE INDEX message_ts ON message(ts) WHERE ghost = 0;
+CREATE INDEX message_ts ON message(ts, id, thread) WHERE ghost = 0;
 CREATE INDEX message_lastmod ON message(lastmod) WHERE ghost = 0;
 CREATE INDEX message_legacy ON message(legacy) WHERE legacy IS NOT NULL;
 CREATE TABLE ref(
@@ -46,6 +48,7 @@ CREATE TABLE file(
     id INTEGER PRIMARY KEY, msg INTEGER NOT NULL, dir INTEGER NOT NULL, name BLOB NOT NULL,
     UNIQUE(dir, name));
 CREATE INDEX file_msg ON file(msg);
+CREATE INDEX file_dir ON file(dir, msg);
 CREATE TABLE tagname(id INTEGER PRIMARY KEY, name BLOB UNIQUE NOT NULL);
 CREATE TABLE tag(tag INTEGER NOT NULL, msg INTEGER NOT NULL, PRIMARY KEY(tag, msg)) WITHOUT ROWID;
 CREATE INDEX tag_msg ON tag(msg);
@@ -215,6 +218,7 @@ impl Store {
         let conn = Connection::open_with_flags(dir.join(FILE_NAME), flags)?;
         conn.busy_timeout(Duration::from_secs(30))?;
         fts5_pretok::register(&conn)?;
+        crate::set::register(&conn)?;
         // FULL: a committed tag change survives power loss (TXN-5).
         conn.execute_batch(
             "PRAGMA synchronous = FULL; PRAGMA cache_size = -262144; PRAGMA wal_autocheckpoint = 20000;",

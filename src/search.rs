@@ -2,13 +2,13 @@
 
 use crate::emit::Value;
 use crate::error::Result;
-use crate::query::{Node, Plan, id_term};
+use crate::query::{Node, id_term};
 use crate::reldate;
+use crate::set::Set;
 use crate::store::{FilePath, MessageId, Tag, files_of, tags_of};
 use chrono::Local;
-use rusqlite::types::Value as Sql;
-use rusqlite::{Connection, params_from_iter};
-use std::collections::{BTreeSet, HashSet};
+use rusqlite::Connection;
+use std::collections::BTreeSet;
 
 /// What to do with messages that have an excluded tag (§8.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,15 +19,20 @@ pub enum Exclude {
     Flag,
 }
 
-/// A query ready to run.
+/// The result of a query.
 pub struct Search<'a> {
     c: &'a Connection,
-    node: Node,
+    /// Matching messages, without those that are excluded.
+    hits: Set,
+    /// Messages with an excluded tag that the query does not mention.
+    excluded: Set,
     exclude: Exclude,
-    /// Tags that exclude a message from this query.
-    excluded: Vec<Tag>,
     pub oldest_first: bool,
 }
+
+/// Up to this many matches are looked up one by one. For more it is quicker
+/// to go through all messages in date order, which the index holds together.
+const FEW: usize = 2000;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Window {
@@ -58,7 +63,6 @@ struct Row {
     subject: String,
     files: usize,
     matched: bool,
-    excluded: bool,
 }
 
 /// Replaces characters that could disturb a terminal (IDX-7).
@@ -77,97 +81,100 @@ pub fn thread_name(id: i64) -> String {
 }
 
 impl<'a> Search<'a> {
-    pub fn new(c: &'a Connection, node: Node, exclude: Exclude, exclude_tags: &[String]) -> Self {
+    pub fn new(
+        c: &'a Connection,
+        node: &Node,
+        exclude: Exclude,
+        exclude_tags: &[String],
+    ) -> Result<Self> {
         let mut mentioned = Vec::new();
         node.mentioned_tags(&mut mentioned);
-        let excluded = match exclude {
-            Exclude::False => Vec::new(),
-            _ => exclude_tags
+        let mut excluded = Set::default();
+        if exclude != Exclude::False {
+            for tag in exclude_tags
                 .iter()
                 .filter(|t| !mentioned.contains(&t.as_str()))
-                .map(|t| t.clone().into_bytes())
-                .collect(),
-        };
-        Search {
+            {
+                excluded.or(&Node::Tag(tag.clone()).matches(c)?);
+            }
+        }
+        let mut hits = node.matches(c)?;
+        if exclude != Exclude::Flag {
+            hits.remove(&excluded);
+        }
+        Ok(Search {
             c,
-            node,
-            exclude,
+            hits,
             excluded,
+            exclude,
             oldest_first: false,
+        })
+    }
+
+    pub fn count_messages(&self) -> usize {
+        self.hits.len()
+    }
+
+    pub fn count_threads(&self) -> Result<usize> {
+        let mut threads = Set::default();
+        self.each(|_, thread| {
+            threads.insert(thread);
+            Ok(true)
+        })?;
+        Ok(threads.len())
+    }
+
+    pub fn count_files(&self) -> Result<usize> {
+        if self.hits.len() <= FEW {
+            let mut n = 0;
+            for id in self.hits.iter() {
+                n += files_of(self.c, id)?.len();
+            }
+            return Ok(n);
         }
-    }
-
-    /// Condition for "has an excluded tag".
-    fn excluded_sql(&self, sql: &mut String, params: &mut Vec<Sql>) {
-        if self.excluded.is_empty() {
-            sql.push('0');
-            return;
-        }
-        sql.push_str("EXISTS(SELECT 1 FROM tag JOIN tagname ON tagname.id = tag.tag WHERE tag.msg = m.id AND name IN (");
-        sql.push_str(&vec!["?"; self.excluded.len()].join(", "));
-        sql.push_str("))");
-        params.extend(self.excluded.iter().map(|t| Sql::Blob(t.clone())));
-    }
-
-    /// `WHERE` for messages in the result.
-    fn condition(&self, plan: Plan) -> (String, Vec<Sql>) {
-        let (mut sql, mut params) = (String::from("m.ghost = 0 AND "), Vec::new());
-        self.node.sql(plan, &mut sql, &mut params);
-        if !self.excluded.is_empty() && self.exclude != Exclude::Flag {
-            sql.push_str(" AND NOT ");
-            self.excluded_sql(&mut sql, &mut params);
-        }
-        (sql, params)
-    }
-
-    fn number(&self, what: &str) -> Result<i64> {
-        let (cond, params) = self.condition(Plan::Sets);
-        let sql = format!("SELECT {what} WHERE {cond}");
-        Ok(self
-            .c
-            .query_row(&sql, params_from_iter(params), |r| r.get(0))?)
-    }
-
-    pub fn count_messages(&self) -> Result<i64> {
-        self.number("count(*) FROM message m")
-    }
-    pub fn count_threads(&self) -> Result<i64> {
-        self.number("count(DISTINCT m.thread) FROM message m")
-    }
-    pub fn count_files(&self) -> Result<i64> {
-        self.number("count(*) FROM file JOIN message m ON m.id = file.msg")
-    }
-
-    /// Calls `f` for each match in order, until it returns false.
-    fn each(&self, plan: Plan, mut f: impl FnMut(MessageId, i64) -> Result<bool>) -> Result<()> {
-        let (cond, params) = self.condition(plan);
-        let dir = if self.oldest_first { "ASC" } else { "DESC" };
-        // Testing one by one only pays off if reading in date order is free.
-        let from = match plan {
-            Plan::Probe => "message m INDEXED BY message_ts",
-            Plan::Sets => "message m",
-        };
-        let sql = format!(
-            "SELECT m.id, m.thread FROM {from} WHERE {cond} ORDER BY m.ts {dir}, m.id {dir}"
-        );
-        let mut q = self.c.prepare(&sql)?;
-        let mut rows = q.query(params_from_iter(params))?;
+        let mut q = self.c.prepare("SELECT msg FROM file INDEXED BY file_msg")?;
+        let mut rows = q.query([])?;
+        let mut n = 0;
         while let Some(r) = rows.next()? {
-            if !f(r.get(0)?, r.get(1)?)? {
+            n += usize::from(self.hits.contains(r.get(0)?));
+        }
+        Ok(n)
+    }
+
+    /// Calls `f` with each match and its thread in order, until it returns
+    /// false.
+    fn each(&self, mut f: impl FnMut(MessageId, i64) -> Result<bool>) -> Result<()> {
+        if self.hits.len() <= FEW {
+            let mut found: Vec<(i64, MessageId, i64)> = Vec::new();
+            let mut q = self
+                .c
+                .prepare_cached("SELECT ts, id, thread FROM message WHERE id = ?")?;
+            for id in self.hits.iter() {
+                found.push(q.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?);
+            }
+            found.sort_unstable();
+            if !self.oldest_first {
+                found.reverse();
+            }
+            for (_, id, thread) in found {
+                if !f(id, thread)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let dir = if self.oldest_first { "ASC" } else { "DESC" };
+        let mut q = self.c.prepare(&format!(
+            "SELECT id, thread FROM message INDEXED BY message_ts WHERE ghost = 0 ORDER BY ts {dir}, id {dir}"
+        ))?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id = r.get(0)?;
+            if self.hits.contains(id) && !f(id, r.get(1)?)? {
                 break;
             }
         }
         Ok(())
-    }
-
-    /// All matching messages, in order.
-    pub fn message_ids(&self) -> Result<Vec<MessageId>> {
-        let mut out = Vec::new();
-        self.each(Plan::Sets, |id, _| {
-            out.push(id);
-            Ok(true)
-        })?;
-        Ok(out)
     }
 
     /// Calls `f` for each matching message within the window.
@@ -176,66 +183,36 @@ impl<'a> Search<'a> {
         window: Window,
         mut f: impl FnMut(MessageId, String) -> Result<()>,
     ) -> Result<()> {
-        let total = if window.offset < 0 {
-            self.count_messages()?
-        } else {
-            0
-        };
-        let mut window = Slice::new(window, total);
-        let plan = self.node.plan(self.c)?;
-        self.each(plan, |id, _| {
+        let mut window = Slice::new(window, self.hits.len());
+        let mut q = self
+            .c
+            .prepare_cached("SELECT mid FROM message WHERE id = ?")?;
+        self.each(|id, _| {
             if window.take() {
-                let mid = self
-                    .c
-                    .prepare_cached("SELECT mid FROM message WHERE id = ?")?
-                    .query_row([id], |r| r.get(0))?;
-                f(id, mid)?;
+                f(id, q.query_row([id], |r| r.get(0))?)?;
             }
             Ok(!window.done())
         })
     }
 
-    /// Calls `f` for each matching thread within the window, with the IDs of
-    /// all matches if they had to be collected.
-    fn each_thread(
-        &self,
-        window: Window,
-        mut f: impl FnMut(i64, Option<&HashSet<MessageId>>) -> Result<()>,
-    ) -> Result<()> {
+    /// Calls `f` for each matching thread within the window.
+    pub fn threads(&self, window: Window, mut f: impl FnMut(i64) -> Result<()>) -> Result<()> {
         let total = if window.offset < 0 {
             self.count_threads()?
         } else {
             0
         };
         let mut window = Slice::new(window, total);
-        let mut seen = HashSet::new();
-        if self.node.plan(self.c)? == Plan::Probe {
-            return self.each(Plan::Probe, |_, thread| {
-                if seen.insert(thread) && window.take() {
-                    f(thread, None)?;
+        let mut seen = Set::default();
+        self.each(|_, thread| {
+            if !seen.contains(thread) {
+                seen.insert(thread);
+                if window.take() {
+                    f(thread)?;
                 }
-                Ok(!window.done())
-            });
-        }
-        let mut matches = Vec::new();
-        self.each(Plan::Sets, |id, thread| {
-            matches.push((id, thread));
-            Ok(true)
-        })?;
-        let ids: HashSet<MessageId> = matches.iter().map(|m| m.0).collect();
-        for (_, thread) in matches {
-            if window.done() {
-                break;
             }
-            if seen.insert(thread) && window.take() {
-                f(thread, Some(&ids))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn threads(&self, window: Window, mut f: impl FnMut(i64) -> Result<()>) -> Result<()> {
-        self.each_thread(window, |t, _| f(t))
+            Ok(!window.done())
+        })
     }
 
     /// Calls `f` with a summary of each matching thread, as it is found.
@@ -245,29 +222,19 @@ impl<'a> Search<'a> {
         separators: (&str, &str),
         mut f: impl FnMut(Summary) -> Result<()>,
     ) -> Result<()> {
-        self.each_thread(window, |thread, ids| {
-            let rows = self.thread_rows(thread, ids)?;
+        self.threads(window, |thread| {
+            let rows = self.thread_rows(thread)?;
             f(self.summarize(thread, &rows, separators)?)
         })
     }
 
     /// The messages of a thread, oldest first.
-    fn thread_rows(&self, thread: i64, ids: Option<&HashSet<MessageId>>) -> Result<Vec<Row>> {
-        let mut params = Vec::new();
-        let mut matched = String::new();
-        match ids {
-            None => self.node.sql(Plan::Probe, &mut matched, &mut params),
-            Some(_) => matched.push('0'),
-        }
-        let mut excluded = String::new();
-        self.excluded_sql(&mut excluded, &mut params);
-        params.push(Sql::Integer(thread));
-        let sql = format!(
-            "SELECT id, mid, ts, author, subject, (SELECT count(*) FROM file WHERE file.msg = m.id), {matched}, {excluded}
-             FROM message m WHERE thread = ? AND ghost = 0 ORDER BY ts, id"
-        );
-        let mut q = self.c.prepare_cached(&sql)?;
-        let rows = q.query_map(params_from_iter(params), |r| {
+    fn thread_rows(&self, thread: i64) -> Result<Vec<Row>> {
+        let mut q = self.c.prepare_cached(
+            "SELECT id, mid, ts, author, subject, (SELECT count(*) FROM file WHERE file.msg = m.id)
+             FROM message m WHERE thread = ? AND ghost = 0 ORDER BY ts, id",
+        )?;
+        let rows = q.query_map([thread], |r| {
             let id = r.get(0)?;
             Ok(Row {
                 id,
@@ -276,23 +243,14 @@ impl<'a> Search<'a> {
                 author: r.get(3)?,
                 subject: r.get(4)?,
                 files: r.get::<_, u32>(5)? as usize,
-                matched: match ids {
-                    None => r.get(6)?,
-                    Some(set) => set.contains(&id),
-                },
-                excluded: r.get(7)?,
+                matched: self.hits.contains(id) && !self.excluded.contains(id),
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let mut row = row?;
-            if row.excluded && self.exclude == Exclude::All {
-                continue;
-            }
-            row.matched &= !row.excluded;
-            out.push(row);
+        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if self.exclude == Exclude::All {
+            rows.retain(|r| !self.excluded.contains(r.id));
         }
-        Ok(out)
+        Ok(rows)
     }
 
     fn summarize(
@@ -383,14 +341,26 @@ impl<'a> Search<'a> {
 
     /// Tags of all matching messages, sorted.
     pub fn tags(&self) -> Result<Vec<Tag>> {
-        let (cond, params) = self.condition(Plan::Sets);
-        let sql = format!(
-            "SELECT name FROM tagname WHERE EXISTS(SELECT 1 FROM tag JOIN message m ON m.id = tag.msg
-             WHERE tag.tag = tagname.id AND {cond}) ORDER BY name"
-        );
-        let mut q = self.c.prepare(&sql)?;
-        let rows = q.query_map(params_from_iter(params), |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut found = BTreeSet::new();
+        if self.hits.len() <= FEW {
+            for id in self.hits.iter() {
+                found.extend(tags_of(self.c, id)?);
+            }
+            return Ok(found.into_iter().collect());
+        }
+        let mut names = self.c.prepare("SELECT id, name FROM tagname")?;
+        let mut messages = self.c.prepare("SELECT msg FROM tag WHERE tag = ?")?;
+        let mut rows = names.query([])?;
+        while let Some(r) = rows.next()? {
+            let mut with_tag = messages.query([r.get::<_, i64>(0)?])?;
+            while let Some(m) = with_tag.next()? {
+                if self.hits.contains(m.get(0)?) {
+                    found.insert(r.get(1)?);
+                    break;
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
     }
 }
 
@@ -415,7 +385,8 @@ struct Slice {
 }
 
 impl Slice {
-    fn new(w: Window, total: i64) -> Self {
+    fn new(w: Window, total: usize) -> Self {
+        let total = total as i64;
         let skip = if w.offset < 0 {
             total + w.offset
         } else {
@@ -583,23 +554,90 @@ mod tests {
 
     fn ids(s: &Store, q: &str) -> String {
         let node = query::parse(q, &["List".into()]).unwrap().node;
-        let run = |plan: Plan| {
-            s.read(|c| {
-                let mut out: Vec<String> = Vec::new();
-                Search::new(c, node.clone(), Exclude::False, &[]).each(plan, |id, _| {
-                    let mid: String =
-                        c.query_row("SELECT mid FROM message WHERE id = ?", [id], |r| r.get(0))?;
-                    out.push(mid[..1].to_owned());
-                    Ok(true)
-                })?;
-                out.sort();
-                Ok(out.concat())
-            })
-            .unwrap()
-        };
-        let (sets, probe) = (run(Plan::Sets), run(Plan::Probe));
-        assert_eq!(sets, probe, "both plans must agree: {q}");
-        sets
+        s.read(|c| {
+            let mut out: Vec<String> = Vec::new();
+            Search::new(c, &node, Exclude::False, &[])?.messages(Window::default(), |_, mid| {
+                out.push(mid[..1].to_owned());
+                Ok(())
+            })?;
+            out.sort();
+            Ok(out.concat())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn many_matches_give_the_same_as_few() {
+        // Above FEW the results come from a different scan.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::create(dir.path()).unwrap();
+        s.write(|tx| {
+            for i in 0..FEW as i64 + 500 {
+                let doc = crate::message::Doc {
+                    mid: i.to_string(),
+                    refs: if i % 3 > 0 {
+                        vec![(i - i % 3).to_string()]
+                    } else {
+                        vec![]
+                    },
+                    timestamp: i * 7919 % 1000,
+                    ..Default::default()
+                };
+                let f = FilePath {
+                    dir: b"d".to_vec(),
+                    name: i.to_string().into_bytes(),
+                };
+                if let Added::New(m) = tx.add_file(&f, &doc)? {
+                    let tag: &[u8] = if i < 1000 { b"low" } else { b"high" };
+                    tx.set_tags(m, &BTreeSet::from([tag.to_vec()]))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.read(|c| {
+            for oldest in [true, false] {
+                let get = |q: &str| -> Result<Vec<(i64, i64)>> {
+                    let mut out = Vec::new();
+                    let mut s = Search::new(c, &query::parse(q, &[])?.node, Exclude::False, &[])?;
+                    s.oldest_first = oldest;
+                    s.each(|id, thread| {
+                        out.push((id, thread));
+                        Ok(true)
+                    })?;
+                    assert_eq!(s.count_files()?, out.len());
+                    let tags = s.tags()?;
+                    assert_eq!(tags.len(), if q == "*" { 2 } else { 1 });
+                    Ok(out)
+                };
+                let (all, low, high) = (get("*")?, get("tag:low")?, get("tag:high")?);
+                assert_eq!((all.len(), low.len()), (FEW + 500, 1000));
+                // Few candidates are checked one by one, many by scanning.
+                assert_eq!(get("id:5 id:7 and tag:low")?.len(), 2);
+                assert_eq!(get("id:5 id:7 and not tag:high")?.len(), 2);
+                assert_eq!(get("not tag:low")?, high);
+                assert_eq!(get("not tag:low and not tag:none")?, high);
+                let of = |s: &[(i64, i64)]| {
+                    all.iter()
+                        .filter(|x| s.contains(x))
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(of(&low), low);
+                assert_eq!(of(&high), high);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn long_queries() {
+        let (_d, s) = store(MAIL);
+        let q: String = (0..50_000).map(|i| format!("id:m{i} ")).collect();
+        assert_eq!(ids(&s, &(q + "id:a@x")), "a");
+        let q: String = (0..5_000).map(|i| format!("thread:{i:016x} ")).collect();
+        assert_eq!(ids(&s, &q), "abc");
     }
 
     #[test]
@@ -646,7 +684,7 @@ mod tests {
     fn lines(s: &Store, q: &str, exclude: Exclude, w: Window) -> Vec<String> {
         s.read(|c| {
             let node = query::parse(q, &[]).unwrap().node;
-            let search = Search::new(c, node, exclude, &["deleted".into()]);
+            let search = Search::new(c, &node, exclude, &["deleted".into()])?;
             let mut out = Vec::new();
             search.summaries(w, (", ", "| "), |s| {
                 out.push(s.text());
@@ -706,22 +744,18 @@ mod tests {
         let (_d, s) = store(MAIL);
         s.read(|c| {
             let q = |t: &str| {
-                Search::new(
-                    c,
-                    query::parse(t, &[]).unwrap().node,
-                    Exclude::True,
-                    &["deleted".into()],
-                )
+                let node = query::parse(t, &[]).unwrap().node;
+                Search::new(c, &node, Exclude::True, &["deleted".into()]).unwrap()
             };
             assert_eq!(
                 (
-                    q("*").count_messages()?,
+                    q("*").count_messages(),
                     q("*").count_threads()?,
                     q("*").count_files()?
                 ),
                 (2, 2, 3)
             );
-            assert_eq!(q("tag:deleted").count_messages()?, 1);
+            assert_eq!(q("tag:deleted").count_messages(), 1);
             assert_eq!(q("*").tags()?, [b"inbox".to_vec(), b"x".to_vec()]);
             let mut files = Vec::new();
             q("tag:inbox").files(Window::default(), Some(2), |f| {

@@ -483,7 +483,8 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     );
     output(|out| {
         store.read(|c| {
-            let mut search = Search::new(c, node, exclude, &ctx.config.list("search.exclude_tags"));
+            let mut search =
+                Search::new(c, &node, exclude, &ctx.config.list("search.exclude_tags"))?;
             search.oldest_first = oldest;
             if what == "summary" {
                 let separators = (separators.0.as_str(), separators.1.as_str());
@@ -545,11 +546,11 @@ fn cmd_count(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     let count = |text: &str| -> Result<String> {
         let node = ctx.parse(text)?;
         store.read(|c| {
-            let s = Search::new(c, node, exclude, &excluded);
+            let s = Search::new(c, &node, exclude, &excluded)?;
             let n = match what {
                 "threads" => s.count_threads()?,
                 "files" => s.count_files()?,
-                _ => s.count_messages()?,
+                _ => s.count_messages(),
             };
             Ok(n.to_string())
         })
@@ -584,9 +585,9 @@ fn changes(
     clear: bool,
 ) -> Result<Vec<Change>> {
     let node = ctx.parse(text)?;
-    let ids = store.read(|c| Search::new(c, node, Exclude::False, &[]).message_ids())?;
+    let ids = store.read(|c| node.matches(c))?;
     Ok(ids
-        .into_iter()
+        .iter()
         .map(|msg| Change {
             msg,
             clear,
