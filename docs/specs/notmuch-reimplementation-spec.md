@@ -876,8 +876,12 @@ Writes a commented config file. **[D/O]**
 - **SRC-7** The `tags` shown are those of all messages in the thread, not just
   the matched ones, except under `--exclude=all`. **[O; the API docs say matched
   only]**
-- **SRC-14** In text output, message IDs are raw, never quoted. **[O]** QRY-17
-  makes each line safe to pass back as a whole query.
+- **SRC-14** In text output, message IDs are raw **[O]**, except those that
+  QRY-17 would not read back: IDs with a space or tab, and IDs that are
+  themselves a complete quoted string. Quote those as in DMP-2, so that each
+  line, passed back as a whole query, finds exactly its message. **[R,
+  deviation]** notmuch prints them raw, so an ID of `zz or tag:inbox` selects
+  the whole inbox. **[O]**
 - **SRC-8** In text output, IDs are prefixed `thread:` and `id:`. In JSON/sexp
   they are bare. **[D/O]**
 - **SRC-9** `--duplicate=N`: for `files`, the Nth file of each message; for

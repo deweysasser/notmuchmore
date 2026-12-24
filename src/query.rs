@@ -567,6 +567,17 @@ pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
     }
 }
 
+/// Writes an ID as a whole query that parses back to it: raw if it can be, and
+/// quoted otherwise (SRC-14).
+pub fn lone_id_term(id: &str) -> String {
+    let raw = format!("id:{id}");
+    if lone_id(&raw) == Some(id) {
+        raw
+    } else {
+        id_term(id)
+    }
+}
+
 /// Writes an ID as a query term that parses back to it (DMP-2).
 pub fn id_term(id: &str) -> String {
     // Quoting is not needed for all of these, but it is what notmuch does.

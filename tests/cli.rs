@@ -252,3 +252,43 @@ fn batch_keeps_a_form_feed_that_ends_an_id() {
         "id:v@x\u{c}\n"
     );
 }
+
+#[test]
+fn ids_that_raw_text_would_misread_are_quoted() {
+    let h = Home::new(1);
+    let odd = [
+        ("zz or tag:new", "id:\"zz or tag:new\""),
+        ("<yy  or  tag:new>", "id:\"yy or tag:new\""),
+        ("<\"0@x\">", "id:\"\"\"0@x\"\"\""),
+    ];
+    for (i, (field, _)) in odd.iter().enumerate() {
+        let text = format!("From: a@x\nSubject: s\nMessage-ID: {field}\n\nhi\n");
+        std::fs::write(h.path().join(format!("mail/f0/cur/odd{i}:2,S")), text).unwrap();
+    }
+    h.run(&["new"]);
+    let mut want: Vec<&str> = odd.iter().map(|(_, term)| *term).collect();
+    want.push("id:0@x");
+    want.sort();
+    for (format, end) in [("text", '\n'), ("text0", '\0')] {
+        let out = h.run(&[
+            "search",
+            "--output=messages",
+            &format!("--format={format}"),
+            "*",
+        ]);
+        let mut got: Vec<&str> = out.split_terminator(end).collect();
+        got.sort();
+        assert_eq!(got, want);
+    }
+    for (i, term) in want.iter().enumerate() {
+        h.run(&["tag", &format!("+t{i}"), "--", term]);
+        assert_eq!(
+            feed(&h, &["tag", "--batch"], &format!("+b{i} -- {term}\n")).0,
+            Some(0)
+        );
+        for tag in ["t", "b"] {
+            let found = h.run(&["search", "--output=messages", &format!("tag:{tag}{i}")]);
+            assert_eq!(found, format!("{term}\n"));
+        }
+    }
+}

@@ -435,12 +435,12 @@ impl<'a> Items<'a> {
         }
         .map_err(write_error)
     }
-    /// A message ID. As text it is printed raw after `id:`, as notmuch does; a
-    /// query of only that line finds the message (QRY-17).
+    /// A message ID. As text it is a query that finds just this message, and
+    /// raw, as in notmuch, wherever that is possible (SRC-14).
     fn id(&mut self, mid: &str) -> Result<()> {
         match self.style {
             Style::Structured(_) => self.item("", mid.as_bytes()),
-            _ => self.item("id:", mid.as_bytes()),
+            _ => self.item("", query::lone_id_term(mid).as_bytes()),
         }
     }
     fn finish(self) -> Result<()> {
