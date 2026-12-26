@@ -281,3 +281,29 @@ fn asks_for_settings_when_there_are_none() {
     assert!(h.run(&["new"]).contains("Added 1 new message"));
     assert_eq!(h.run(&["config", "get", "user.name"]), "Me\n");
 }
+
+/// A copy that is renamed while we work must not lose its text for good.
+#[test]
+fn a_copy_that_moves_keeps_its_text() {
+    let h = maildir();
+    let cur = h.path().join("mail/inbox/cur");
+    let write = |name: &str, word: &str| {
+        std::fs::write(cur.join(name), mail("1").replace("body", word)).unwrap();
+    };
+    write("a:2,", "first");
+    write("b:2,", "second");
+    h.run(&["new"]);
+    assert_eq!(h.count("first and second"), 1);
+    let args = ["reindex", "*"];
+
+    std::fs::rename(cur.join("b:2,"), cur.join("b:2,S")).unwrap();
+    assert_eq!(h.command(&args).output().unwrap().status.code(), Some(1));
+    h.run(&["new"]);
+    assert_eq!(h.count("first and second"), 1);
+
+    std::fs::rename(cur.join("b:2,S"), cur.join("b:2,F")).unwrap();
+    let third = mail("1").replace("body", "third");
+    assert_eq!(insert(&h, &["--folder=inbox"], &third).0, Some(0));
+    h.run(&["new"]);
+    assert_eq!(h.count("first and second and third"), 1);
+}

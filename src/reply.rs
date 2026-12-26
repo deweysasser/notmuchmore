@@ -7,6 +7,7 @@ use crate::message::{self, Mailbox, address_header, people};
 use crate::render::{Leaf, Mail, one_line, text_header};
 use crate::search::{Search, Window};
 use crate::show::{Item, Shower};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -71,17 +72,27 @@ struct Headers {
     references: String,
 }
 
+/// Whether this can stand in a header without turning into something else, such
+/// as two addresses. Only a quoted local part may hold special characters.
+fn is_one_address(address: &str) -> bool {
+    let rest = match address.strip_prefix('"').and_then(|a| a.rsplit_once('"')) {
+        Some((_, domain)) => domain,
+        None => address,
+    };
+    !address.is_empty() && !rest.contains(|c: char| c.is_whitespace() || ",;<>\"".contains(c))
+}
+
 /// Whom to answer (RPL-1 to RPL-3), as To, Cc and Bcc.
 fn recipients(fields: &Fields, user: &User, all: bool) -> [Vec<Mailbox>; 3] {
     let get = |name| people(address_header(fields, name));
     let (from, reply_to) = (get("From"), get("Reply-To"));
     let lists = [get("To"), get("Cc"), get("Bcc")];
-    let listed = |m: &Mailbox| {
-        lists[..2]
-            .iter()
-            .flatten()
-            .any(|l| l.address.eq_ignore_ascii_case(&m.address))
-    };
+    let known: HashSet<String> = lists[..2]
+        .iter()
+        .flatten()
+        .map(|m| m.address.to_lowercase())
+        .collect();
+    let listed = |m: &Mailbox| known.contains(&m.address.to_lowercase());
     // Some mailing lists set Reply-To to themselves. Then an answer to the
     // sender alone would go to everyone.
     let sender = if reply_to.iter().all(listed) {
@@ -89,16 +100,12 @@ fn recipients(fields: &Fields, user: &User, all: bool) -> [Vec<Mailbox>; 3] {
     } else {
         reply_to
     };
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut others = |list: Vec<Mailbox>| -> Vec<Mailbox> {
         list.into_iter()
             .filter(|m| {
                 let address = m.address.to_lowercase();
-                let new = !address.is_empty() && !user.owns(m) && !seen.contains(&address);
-                if new {
-                    seen.push(address);
-                }
-                new
+                is_one_address(&address) && !user.owns(m) && seen.insert(address)
             })
             .collect()
     };
@@ -377,6 +384,7 @@ mod tests {
             "In-Reply-To: <id@x>\nReferences: <id@x>\nTo: A <a@x>, b@x\nCc: c@x\nBcc: d@x\n\n"
         );
         assert!(made(mail, false).ends_with("\nTo: A <a@x>\n\n"));
+        assert!(!made("From: <a@x, evil@bad>\nTo: b@x\n\n", true).contains("evil"));
     }
 
     #[test]

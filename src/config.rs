@@ -488,7 +488,13 @@ impl Config {
         }
         let mut text = file.lines.join("\n");
         text.push('\n');
-        write_atomically(path, text.as_bytes())
+        // People keep the real file elsewhere, among their dotfiles (CFG-3).
+        let target = match std::fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+            Err(e) => return Err(Error::Io(path.to_owned(), e)),
+        };
+        write_atomically(&target, text.as_bytes())
     }
 
     /// Resolves the mail root and index location (§3.3).
@@ -629,26 +635,28 @@ fn find_file(env: &Env) -> Result<PathBuf> {
     .ok_or_else(|| Error::msg("Error: cannot load config file."))
 }
 
-/// Replaces a file in one step, following symlinks (CFG-2, CFG-3).
+/// Replaces a file in one step. A symlink is replaced, not followed: in a
+/// directory that others can write, it could lead to any file of the user's.
 pub fn write_atomically(path: &Path, data: &[u8]) -> Result<()> {
-    let target = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(Error::Io(path.to_owned(), e)),
-    };
+    use std::os::unix::fs::MetadataExt;
+    let target = path;
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let failed = |e| Error::Io(target.clone(), e);
+    let failed = |e| Error::Io(target.to_owned(), e);
     let (tmp, mut file) = new_file(dir, target.file_name().unwrap_or_default()).map_err(failed)?;
     let mut write = || -> std::io::Result<()> {
-        if let Ok(meta) = std::fs::metadata(&target) {
+        // Someone else's file must not decide who can read this one.
+        if let Ok(meta) = std::fs::symlink_metadata(target)
+            && meta.is_file()
+            && meta.uid() == file.metadata()?.uid()
+        {
             file.set_permissions(meta.permissions())?;
         }
         file.write_all(data)?;
         file.sync_all()?;
-        std::fs::rename(&tmp, &target)?;
+        std::fs::rename(&tmp, target)?;
         std::fs::File::open(dir)?.sync_all()
     };
     write().map_err(|e| {

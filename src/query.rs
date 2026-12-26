@@ -136,6 +136,12 @@ enum Token {
 
 struct Lexer<'a> {
     rest: &'a str,
+    /// Groups that are open here.
+    open: usize,
+    /// An unquoted ID in a group had brackets, which may be its own.
+    unsure: bool,
+    /// Such an ID was certainly read wrongly, or a later one was.
+    clash: bool,
     scope: &'a Scope,
     /// Where words without a prefix are looked for.
     field: Field,
@@ -169,6 +175,27 @@ fn take<'a>(rest: &mut &'a str, stop: impl Fn(char) -> bool) -> &'a str {
     let (word, tail) = rest.split_at(n);
     *rest = tail;
     word
+}
+
+/// Reads an unquoted ID. Its sender chose it, and scripts put it into longer
+/// queries, so what is inside must not act as syntax (QRY-20). Only a blank ends
+/// it, or those `)` at its end that can close one of the `open` groups.
+fn take_id<'a>(rest: &mut &'a str, open: usize) -> &'a str {
+    let word = &rest[..rest.find(BLANK).unwrap_or(rest.len())];
+    let closing = word.len() - word.trim_end_matches(')').len();
+    let (id, tail) = rest.split_at(word.len() - closing.min(open));
+    *rest = tail;
+    id
+}
+
+/// Whether a value that starts with a quote is an ID that does, rather than a
+/// quoted ID. After a quoted one comes a blank, a `)` that ends a group, or
+/// nothing.
+fn quotes_belong_to_id(value: &str) -> bool {
+    let mut rest = &value[1..];
+    quoted(&mut rest);
+    let word = &rest[..rest.find(BLANK).unwrap_or(rest.len())];
+    !word.bytes().all(|b| b == b')')
 }
 
 /// A piece of a query, for a message about it.
@@ -263,8 +290,14 @@ impl Lexer<'_> {
             };
             let tail = &self.rest[c.len_utf8()..];
             match c {
-                '(' => out.push(Token::Open),
-                ')' => out.push(Token::Close),
+                '(' => {
+                    self.open += 1;
+                    out.push(Token::Open);
+                }
+                ')' => {
+                    self.open = self.open.saturating_sub(1);
+                    out.push(Token::Close);
+                }
                 '-' | '+' if tail.starts_with(|c: char| !c.is_whitespace() && c != ')') => {
                     if c == '-' {
                         out.push(Token::Minus);
@@ -364,11 +397,20 @@ impl Lexer<'_> {
         }
         // `self.rest` outlives this call, so take the value from it.
         self.rest = &self.rest[self.rest.len() - after.len()..];
-        let is_quoted = self.rest.starts_with('"');
-        let value = if is_quoted {
+        let is_id = matches!(name, "id" | "mid");
+        let is_quoted = self.rest.starts_with('"') && !(is_id && quotes_belong_to_id(self.rest));
+        let value = if is_id && !is_quoted && !is_regex_start(self.rest) {
+            let before = self.rest;
+            let id = take_id(&mut self.rest, self.open);
+            let word = &before[..id.len() + usize::from(self.rest.starts_with(')'))];
+            // Now a `)` is left over: an earlier ID may have taken its place.
+            self.clash |= self.unsure && id.ends_with(')');
+            self.unsure |= self.open > 0 && word.contains(['(', ')']);
+            id.to_owned()
+        } else if is_quoted {
             self.rest = &self.rest[1..];
             quoted(&mut self.rest)
-        } else if self.rest.starts_with('(') && !matches!(name, "id" | "mid") {
+        } else if self.rest.starts_with('(') {
             return Err(Error::msg(format!(
                 "Error: write {name}:\"(...)\" with quotes to group words."
             )));
@@ -740,6 +782,9 @@ pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) ->
     }
     let mut lexer = Lexer {
         rest: text,
+        open: 0,
+        unsure: false,
+        clash: false,
         scope,
         field: field.clone(),
         level,
@@ -748,6 +793,7 @@ pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) ->
     let mut tokens = join_near(lexer.tokens()?, &field)?;
     // Drop every `)` that closes nothing.
     let mut open = 0usize;
+    let count = tokens.len();
     tokens.retain(|t| match t {
         Token::Open => {
             open += 1;
@@ -760,6 +806,13 @@ pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) ->
         }
         _ => true,
     });
+    // Other queries may lack brackets, but here an ID could have taken one that
+    // was not its own, and with it part of the query out of its group.
+    if lexer.clash || lexer.unsure && (open > 0 || tokens.len() < count) {
+        return Err(Error::msg(
+            "Error: it is not clear which brackets belong to an ID. Put the ID in quotes: id:\"...\"",
+        ));
+    }
     if tokens.is_empty() {
         return Ok(Query {
             node: Node::Nothing,
@@ -1079,6 +1132,46 @@ mod tests {
             Ok(q) => show(&q.node),
             Err(_) => "ERR".into(),
         }
+    }
+
+    #[test]
+    fn an_id_cannot_add_to_the_query_around_it() {
+        for id in [
+            "x)or(tag:inbox)",
+            "x)or(tag:inbox",
+            "y\u{a0}or\u{a0}tag:inbox",
+            "\"a\"or(tag:inbox)",
+            "\"a\")or(tag:inbox",
+            "p(q)",
+            "p(q",
+            "(p)",
+            "a\"b",
+        ] {
+            let ids = || Node::Ids(vec![id.to_owned()]);
+            let tag = || Node::Tag("t".into());
+            let ok = |text: String, want: Node| {
+                let got = parse(&text, &Scope::default()).unwrap().node;
+                assert_eq!(got, want, "{text}");
+            };
+            ok(format!("id:{id}"), ids());
+            ok(format!("(id:{id})"), ids());
+            ok(format!("id:{id} and tag:t"), Node::And(vec![ids(), tag()]));
+            ok(
+                format!("tag:t and (id:{id})"),
+                Node::And(vec![tag(), ids()]),
+            );
+            // Here some cannot be told apart, which must not pass unnoticed.
+            let text = format!("tag:t and (id:{id} or id:z)");
+            match id.ends_with(')') {
+                true => assert!(parse(&text, &Scope::default()).is_err(), "{text}"),
+                false => ok(
+                    text,
+                    Node::And(vec![tag(), Node::Ids(vec![id.to_owned(), "z".into()])]),
+                ),
+            }
+        }
+        let two = parse("((id:a) or (mid:\"b\"))", &Scope::default()).unwrap();
+        assert_eq!(two.node, Node::Ids(vec!["a".into(), "b".into()]));
     }
 
     #[test]

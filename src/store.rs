@@ -59,7 +59,6 @@ CREATE TABLE file(
     name BLOB NOT NULL, hash INTEGER NOT NULL, stamp INTEGER NOT NULL DEFAULT 0,
     UNIQUE(dir, name));
 CREATE INDEX file_msg ON file(msg);
-CREATE INDEX file_hash ON file(msg, hash);
 CREATE INDEX file_dir ON file(dir, msg);
 CREATE TABLE tagname(id INTEGER PRIMARY KEY, name BLOB UNIQUE NOT NULL);
 CREATE TABLE tag(tag INTEGER NOT NULL, msg INTEGER NOT NULL, PRIMARY KEY(tag, msg)) WITHOUT ROWID;
@@ -216,6 +215,10 @@ impl Store {
             tx.execute(set, params!["thread", 0])?;
             tx.commit()?;
         }
+        // Only for speed, so databases without it are not another version.
+        store
+            .conn
+            .execute_batch("CREATE INDEX IF NOT EXISTS file_hash ON file(msg, hash)")?;
         drop(_guard);
         store.check_version()?;
         Ok(store)
@@ -301,6 +304,16 @@ impl Store {
         Ok(out)
     }
 
+    fn copy_to(&self, file: &Path) -> Result<()> {
+        let name = file
+            .to_str()
+            .ok_or_else(|| Error::msg("Error: the backup path must be valid UTF-8."))?;
+        self.conn.execute("VACUUM INTO ?", [name])?;
+        std::fs::File::open(file)
+            .and_then(|f| f.sync_all())
+            .at(file)
+    }
+
     /// Rebuilds the database without unused space. Others can go on reading.
     /// With `backup`, first saves a copy in a new directory (CMD-5).
     pub fn compact(&mut self, backup: Option<&Path>) -> Result<()> {
@@ -308,15 +321,14 @@ impl Store {
         if let Some(dir) = backup {
             std::fs::DirBuilder::new().mode(0o700).create(dir).at(dir)?;
             let file = dir.join(FILE_NAME);
-            let name = file
-                .to_str()
-                .ok_or_else(|| Error::msg("Error: the backup path must be valid UTF-8."))?;
-            self.conn.execute("VACUUM INTO ?", [name])?;
-            for path in [file.as_path(), dir] {
-                std::fs::File::open(path)
-                    .and_then(|f| f.sync_all())
-                    .at(path)?;
-            }
+            self.copy_to(&file).inspect_err(|_| {
+                // Part of a copy must not look like a backup.
+                let _ = std::fs::remove_file(&file);
+                let _ = std::fs::remove_dir(dir);
+            })?;
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .at(dir)?;
         }
         self.conn.execute_batch(
             "INSERT INTO fts(fts) VALUES('optimize'); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",

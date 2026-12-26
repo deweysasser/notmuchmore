@@ -324,8 +324,17 @@ pub(crate) mod tests {
                 })
                 .fold(f64::MAX, f64::min)
         };
-        let (one, four) = (time(n), time(4 * n));
-        assert!(four < one * 9.0 + 0.01, "{what}: {one} s, then {four} s");
+        // Something else may have used the machine during one of the two, but
+        // quadratic work fails every time.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (one, four) = (time(n), time(4 * n));
+            if four < one * 9.0 + 0.01 {
+                return;
+            }
+            seen.push((one, four));
+        }
+        panic!("{what}: seconds for 1 and 4 times the work: {seen:?}");
     }
 
     fn index(text: &str) -> String {

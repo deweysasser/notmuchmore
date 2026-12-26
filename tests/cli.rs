@@ -377,3 +377,15 @@ fn a_tag_change_that_cannot_be_saved_fails() {
         h.check();
     }
 }
+
+#[test]
+fn a_dump_does_not_write_through_a_link() {
+    let h = Home::new(1);
+    h.run(&["new"]);
+    let (victim, link) = (h.path().join("victim"), h.path().join("out"));
+    std::fs::write(&victim, "precious").unwrap();
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    h.run(&["dump", "--output=out"]);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+    assert!(link.symlink_metadata().unwrap().is_file());
+}

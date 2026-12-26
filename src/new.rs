@@ -25,6 +25,8 @@ const MAX_THREADS: usize = 8;
 const WINDOW: usize = 64;
 /// How much text to read for one message with many different copies.
 const MAX_REBUILD: usize = 4 * crate::text::MAX_TEXT;
+/// How many different copies of one message to index.
+const MAX_COPIES: usize = 1000;
 /// How often to rescan when files move while we look.
 const MAX_PASSES: usize = 3;
 
@@ -512,8 +514,8 @@ impl Job<'_> {
 
 /// The files of one message.
 pub(crate) enum Copies {
-    /// Those that differ, in order.
-    Read(Vec<Doc>),
+    /// Those that differ, in order. `all` is false if there were too many.
+    Read { docs: Vec<Doc>, all: bool },
     /// One of them could not be read, so the message may have more text.
     Unreadable,
 }
@@ -535,18 +537,20 @@ pub(crate) fn copies(
             Parsed::Doc(d) if d.mid == mid && hashes.insert(d.hash) => {
                 size += d.columns.iter().map(String::len).sum::<usize>();
                 docs.push(*d);
-                if size > MAX_REBUILD {
-                    break;
+                if size > MAX_REBUILD || docs.len() == MAX_COPIES {
+                    return Ok(Copies::Read { docs, all: false });
                 }
             }
-            Parsed::Failed(_) => return Ok(Copies::Unreadable),
+            // One that vanished has probably been renamed. The next scan finds it,
+            // but as nothing new, so the message has to stay stale until then.
+            Parsed::Failed(_) | Parsed::Vanished => return Ok(Copies::Unreadable),
             _ => {}
         }
     }
-    Ok(Copies::Read(docs))
+    Ok(Copies::Read { docs, all: true })
 }
 
-/// Indexes a message again from its files. If one cannot be read, keeps the
+/// Indexes a message again from its files, and returns what was in them. If one cannot be read, keeps the
 /// old text and leaves the message stale, to try again next time.
 pub(crate) fn rebuild(
     tx: &mut Tx,
@@ -554,10 +558,17 @@ pub(crate) fn rebuild(
     index: &IndexConfig,
     msg: MessageId,
     tok: &mut Tokenizer,
-) -> Result<()> {
+) -> Result<Vec<Doc>> {
     match copies(tx, root, index, msg, tok)? {
-        Copies::Read(docs) => tx.replace_text(msg, &docs),
-        Copies::Unreadable => Ok(()),
+        Copies::Read { docs, all } => {
+            // The files left out may have links too.
+            if all && !docs.is_empty() {
+                tx.relink(msg, &docs)?;
+            }
+            tx.replace_text(msg, &docs)?;
+            Ok(docs)
+        }
+        Copies::Unreadable => Ok(Vec::new()),
     }
 }
 

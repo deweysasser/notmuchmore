@@ -369,7 +369,8 @@ When a file's Message-ID already exists:
 - **IDX-18** `reindex` rebuilds all derived data and thread links from files. It
   MUST preserve tags and properties, except properties starting with `index.`,
   which are removed and recomputed. **[D]** A message whose files are all missing
-  is left to `new`, which can tell a move from a deletion. notmuch drops it, tags
+  is left to `new`, which can tell a move from a deletion. The same goes for one
+  with any file missing or unreadable, or its text would be lost. notmuch drops it, tags
   included. **[O; R, deviation]**
 - **IDX-19** If the links changed, split the thread into its connected parts. The
   largest keeps the thread ID. **[R]**
@@ -534,6 +535,13 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
   order. `/n` sets the distance. **[D]** Lowercase works too. **[O]**
 - **QRY-18** An empty subquery (`thread:{}`, a saved query with no terms) is an
   error, as it would otherwise match everything. **[R]**
+- **QRY-20** The same holds for IDs inside a larger query, as in `"$id and
+  tag:x"` or `xargs notmuch tag`. An unquoted ID ends only at a space, tab, CR or
+  LF, not at other Unicode blanks. In a group, `)` at its end closes the group.
+  If the brackets of a query with such an ID do not balance, it is an error:
+  otherwise an ID ending in `)` could move terms out of their group. **[R]**
+  An ID that contains a real space is printed in quotes, but `xargs` without
+  `-d '\n'` removes those. notmuch has the same gap. **[O]**
 - **QRY-19** Bound the total size of a query after saved queries are expanded.
   They can refer to each other and grow exponentially. **[R]**
 
