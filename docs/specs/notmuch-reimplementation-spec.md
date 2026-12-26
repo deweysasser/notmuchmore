@@ -368,7 +368,11 @@ When a file's Message-ID already exists:
 
 - **IDX-18** `reindex` rebuilds all derived data and thread links from files. It
   MUST preserve tags and properties, except properties starting with `index.`,
-  which are removed and recomputed. **[D]**
+  which are removed and recomputed. **[D]** A message whose files are all missing
+  is left to `new`, which can tell a move from a deletion. notmuch drops it, tags
+  included. **[O; R, deviation]**
+- **IDX-19** If the links changed, split the thread into its connected parts. The
+  largest keeps the thread ID. **[R]**
 
 ---
 
@@ -527,7 +531,11 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
 - **QRY-5** An unknown `foo:bar` is not an error; it is treated as text. **[O]**
   The program SHOULD warn on stderr. **[R]**
 - **QRY-6** `NEAR` is within 10 words, any order. `ADJ` is within 10 words, in
-  order. `/n` sets the distance. **[D]**
+  order. `/n` sets the distance. **[D]** Lowercase works too. **[O]**
+- **QRY-18** An empty subquery (`thread:{}`, a saved query with no terms) is an
+  error, as it would otherwise match everything. **[R]**
+- **QRY-19** Bound the total size of a query after saved queries are expanded.
+  They can refer to each other and grow exponentially. **[R]**
 
 ### 8.2 Words, stemming, phrases
 
@@ -577,7 +585,7 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
   recursion. **[R]**
 - **sexp:** embeds an s-expression query. **[D]**
 - **lastmod:a..b** — open ends allowed. Negative values count back from the
-  current revision. **[D/O]**
+  current revision. **[D/O]** `lastmod:N` is `lastmod:N..N`. **[O]**
 - **`<ts>..<ts>`** without a prefix is a legacy timestamp range. **[D]**
 - **from:, subject:** `/re/` matches the stored header value.
 
@@ -594,6 +602,7 @@ value    = word | word"*" | quoted | /regex/ | range | {subquery}
 `date:<expr>..!` (same), and open ends `date:x..`, `date:..x`. **[D]**
 
 - **DTE-1** Spaces are not allowed. Use `_`, or in most cases `-`. **[D]**
+- **DTE-19** A range with an open start leaves out mail without a date. **[R]**
 - **DTE-2** Expressions are interpreted in local time unless a zone is
   given. **[O/R]**
 - **DTE-3** An expression denotes a span. `since` uses its start, `until` its
@@ -841,7 +850,7 @@ Directory search order: `database.hook_dir`; then
 | 1 | Any other failure |
 | 20 | `--format-version` too old |
 | 21 | `--format-version` too new |
-| 75 | Temporary failure, retry (`new`, `insert`) |
+| 75 | Temporary failure, retry (`insert`; `new` waits for the lock instead) |
 
 ### 11.2 `setup`
 
@@ -925,7 +934,12 @@ cutoff. **[R]**
   conversion. A multipart or message part is reproduced byte-for-byte, with its
   headers. **[D]**
 - **SHW-5** HTML content is omitted unless `--include-html` or
-  `--part`. **[D]** Its `content-length` is given instead. **[O]**
+  `--part`. **[D]** Its `content-length` is given instead. **[O]** Structured
+  output of one part still needs `--include-html`. **[O]**
+- **SHW-10** Raw parts are the exact bytes. 0.38.3 adds a line break to
+  some. **[O; R, deviation]**
+- **SHW-11** Show a multipart part without a boundary as text, so that its content
+  is not lost. Never print `(null)` for a missing header. **[R, deviation]**
 - **SHW-6** `mbox` uses mboxrd quoting: add one `>` to lines matching
   `^>*From `. **[D]**
 - **SHW-7** With `--part`, or with `--duplicate`, the structured output is the
@@ -1071,6 +1085,8 @@ reads one message from stdin. **[D]**
 - **INS-7** Rewrite a leading mbox `From ` line as `X-Envelope-From:`. **[D/O]**
 - **INS-8** On an indexing failure, delete the file and exit non-zero, so the
   MTA retries. With `--keep`, keep it and exit 0. **[D/O]**
+- **INS-10** A failing `post-insert` hook is reported but does not change the exit
+  code: the message has arrived. **[O]**
 - **INS-9** Exit 75 for temporary failures. **[D]** Never report success unless
   the message is on disk. **[R]**
 
@@ -1111,8 +1127,9 @@ reads one message from stdin. **[D]**
   sorted. **[D/O]**
 - **CMD-4** `reindex [--decrypt=] <query>` — §5.6. **[D]**
 - **CMD-5** `compact [--backup=DIR] [--quiet]`: hold the write lock, build beside
-  the original, swap atomically. DIR must not exist and must be on the same
-  filesystem. **[D]**
+  the original, swap atomically. DIR must not exist. **[D]** On SQLite this is
+  `VACUUM`, after `VACUUM INTO` for the backup, which can be on any file
+  system.
 
 ---
 
@@ -1153,6 +1170,10 @@ reads one message from stdin. **[D]**
 - **TXN-14** An error in the writer MUST stop the parser threads and exit
   non-zero, never hang. **[R; the spike hung this way]**
 - **TXN-7** Create the database directory 0700. Observed 0755. **[R/O]**
+  Files are 0600. If the directory has both setgid and group write, it is meant
+  to be shared: then they are 0660, whatever the umask. Without setgid, a file
+  would belong to the group of whoever creates it, so group write alone is not
+  enough. **[R]**
 
 ---
 
@@ -1242,6 +1263,7 @@ CLI in principle, so it may work unmodified; test that first.
 | B4 | Reply runs MIME parts together on one line | RPL-11 |
 | B5 | Sexp queries ignore trailing expressions | SXP-6 |
 | B6 | An excess `--part` succeeds silently | SHW-8 |
+| B8 | Reply drops `References` when the original has only `In-Reply-To` | Use `In-Reply-To` as RFC 5322 says |
 | B7 | The SHA-1 for over-long Message-IDs includes the string's trailing NUL byte | DAT-7: store the full ID. DAT-8 keeps migration working |
 
 ---

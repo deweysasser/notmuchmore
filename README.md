@@ -6,12 +6,19 @@ It keeps its own index and does not touch notmuch's.
 
 ## Status
 
-Milestone 1. Works: `new`, `search`, `count`, `tag`, `dump`, `restore`, `config`.
+All of notmuch's commands and query terms work, and it can stand in for the
+`notmuch` program: link or copy it to that name. Output is meant to be the same
+as that of 0.38.3, apart from the differences listed in
+`tests/diff/allowed.json`.
 
-Not there yet: `show`, `reply`, `insert`, `address`, `reindex`, `compact`, and
-the query terms `date:`, `lastmod:`, `query:`, `sexp:`, `thread:{…}`, regular
-expressions, `NEAR` and `ADJ`. Using one of these terms is an error, never a
-silently wrong result.
+Not there:
+
+- Decryption and signature checks. Encrypted parts are shown as encrypted, and
+  `--decrypt` and `--verify` have no effect.
+- libnotmuch. Programs that use the library instead of the command (the Python
+  bindings, afew, alot, neomutt) need the real one.
+- `notmuch git`, and other programs that come with notmuch. If they are
+  installed, `notmuchmore git` runs them, but `notmuch-git` uses the library.
 
 ## Moving from notmuch
 
@@ -41,5 +48,8 @@ mail files to match tags, so run `new` in the other one afterwards.
 included. Intended differences are in `tests/diff/allowed.json`, with the exact
 output expected. With `--mail` it works on
 hard links to your mail and changes nothing in the original folder.
+
+`compact` needs free space for a copy of the index, there and in `/var/tmp`
+(or `$SQLITE_TMPDIR`).
 
 The design and its reasons are in `docs/specs/`.
