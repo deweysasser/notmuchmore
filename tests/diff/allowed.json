@@ -37,7 +37,7 @@
   "why": "Q1: from: and subject: match by stem, as documented",
   "exit": 0,
   "ours": [
-   "thread:T0  December 02 [2/2(3)] Alice Smith, Bob; Running detailed plans (flagged inbox replied)"
+   "thread:T0  DATE [2/2(3)] Alice Smith, Bob; Running detailed plans (flagged inbox replied)"
   ]
  },
  "count -- from:smiths": {
@@ -63,12 +63,12 @@
   "why": "Q1: from: and subject: match by stem, as documented",
   "exit": 0,
   "ours": [
-   "thread:T0  December 08 [1/1] Alice Smith; signed (inbox signed unread)",
-   "thread:T1  December 07 [1/1] Alice Smith; forwarded (inbox unread)",
-   "thread:T2  December 07 [1/1] Alice Smith; forwarded (inbox unread)",
-   "thread:T3  December 06 [1/1] Alice Smith; attach (attachment inbox unread)",
-   "thread:T4  December 03 [1/2] Smith, Carol| Dan; ghostchild (inbox unread)",
-   "thread:T5  December 01 [1/2(3)] Alice Smith| Bob; Running detailed plans (flagged inbox replied)"
+   "thread:T0  DATE [1/1] Alice Smith; signed (inbox signed unread)",
+   "thread:T1  DATE [1/1] Alice Smith; forwarded (inbox unread)",
+   "thread:T2  DATE [1/1] Alice Smith; forwarded (inbox unread)",
+   "thread:T3  DATE [1/1] Alice Smith; attach (attachment inbox unread)",
+   "thread:T4  DATE [1/2] Smith, Carol| Dan; ghostchild (inbox unread)",
+   "thread:T5  DATE [1/2(3)] Alice Smith| Bob; Running detailed plans (flagged inbox replied)"
   ]
  },
  "search --output=files --duplicate=2 *": {
@@ -226,7 +226,7 @@
   "why": "an empty subject is stored, so a pattern can match it",
   "exit": 0,
   "ours": [
-   "thread:T0   October 10 [1/1] ;  (inbox unread)"
+   "thread:T0   DATE [1/1] ;  (inbox unread)"
   ]
  },
  "count --query=sexp -- (folder (starts-with INB))": {
@@ -254,7 +254,7 @@
    "message{ id:s6@x depth:0 match:1 excluded:0 filename:ROOT/show/6",
    "",
    "header{",
-   "Shown <s@x> (October 10) (inbox unread)",
+   "Shown <s@x> (DATE) (inbox unread)",
    "Subject: noboundary",
    "From: Shown <s@x>",
    "Date: Sat, 10 Oct 2026 00:44:00 +0000",
@@ -277,28 +277,28 @@
   "why": "A container without a boundary is shown as text, or its content would be lost",
   "exit": 0,
   "ours": [
-   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
   ]
  },
  "show --format=sexp -- id:s6@x": {
   "why": "A container without a boundary is shown as text, or its content would be lost",
   "exit": 0,
   "ours": [
-   "((((:id \"s6@x\" :match t :excluded nil :filename (\"ROOT/show/6\") :timestamp 1791593040 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"plain stuff\\n\")) :crypto () :headers (:Subject \"noboundary\" :From \"Shown <s@x>\" :Date \"Sat, 10 Oct 2026 00:44:00 +0000\")) ())))"
+   "((((:id \"s6@x\" :match t :excluded nil :filename (\"ROOT/show/6\") :timestamp 1791593040 :date_relative \"DATE\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"plain stuff\\n\")) :crypto () :headers (:Subject \"noboundary\" :From \"Shown <s@x>\" :Date \"Sat, 10 Oct 2026 00:44:00 +0000\")) ())))"
   ]
  },
  "show --format=json --include-html -- id:s6@x": {
   "why": "A container without a boundary is shown as text, or its content would be lost",
   "exit": 0,
   "ours": [
-   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
   ]
  },
  "show --part=0 --format=json -- id:s6@x": {
   "why": "A container without a boundary is shown as text, or its content would be lost",
   "exit": 0,
   "ours": [
-   "{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}"
+   "{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}"
   ]
  },
  "show --part=1 -- id:s6@x": {
@@ -319,7 +319,7 @@
   "why": "A container without a boundary is shown as text, or its content would be lost",
   "exit": 0,
   "ours": [
-   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": \"ROOT/show/6\", \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": \"ROOT/show/6\", \"timestamp\": 1791593040, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
   ]
  },
  "show --format=text -- id:s11@x": {
@@ -330,7 +330,7 @@
    "message{ id:s11@x depth:0 match:1 excluded:0 filename:ROOT/show/11",
    "",
    "header{",
-   " (October 10) (inbox unread)",
+   " (DATE) (inbox unread)",
    "Subject: nobody",
    "From: ",
    "Date: Sat, 10 Oct 2026 00:55:00 +0000",
@@ -357,7 +357,7 @@
    "message{ id:s11@x depth:0 match:1 excluded:0 filename:ROOT/show/11",
    "",
    "header{",
-   " (October 10) (inbox unread)",
+   " (DATE) (inbox unread)",
    "Subject: nobody",
    "From: ",
    "Date: Sat, 10 Oct 2026 00:55:00 +0000",
@@ -651,14 +651,14 @@
   "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
   "exit": 0,
   "ours": [
-   "{\"reply-headers\": {\"Subject\": \"Re: C\u00e9 x\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\", \"Cc\": \"J\u00f6rg <j@y>\", \"In-reply-to\": \"<s10@x>\", \"References\": \"<s10@x>\"}, \"original\": {\"id\": \"s10@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/show/10\"], \"timestamp\": 1791593160, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"\\ttab \\u0001 \\\"q\\\" \\\\ end\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"C\u00e9 x\", \"From\": \"\\\"Doe, Jane\\\" <j@x>\", \"To\": \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\", \"Cc\": \"J\u00f6rg <j@y>, a@x\", \"Date\": \"Sat, 10 Oct 2026 00:46:00 +0000\"}}}"
+   "{\"reply-headers\": {\"Subject\": \"Re: Cé x\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\", \"Cc\": \"Jörg <j@y>\", \"In-reply-to\": \"<s10@x>\", \"References\": \"<s10@x>\"}, \"original\": {\"id\": \"s10@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/show/10\"], \"timestamp\": 1791593160, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"\\ttab \\u0001 \\\"q\\\" \\\\ end\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"Cé x\", \"From\": \"\\\"Doe, Jane\\\" <j@x>\", \"To\": \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\", \"Cc\": \"Jörg <j@y>, a@x\", \"Date\": \"Sat, 10 Oct 2026 00:46:00 +0000\"}}}"
   ]
  },
  "reply --format=sexp -- id:s10@x": {
   "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
   "exit": 0,
   "ours": [
-   "(:reply-headers (:Subject \"Re: C\u00e9 x\" :From \"Me Myself <me@example.org>\" :To \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\" :Cc \"J\u00f6rg <j@y>\" :In-reply-to \"<s10@x>\" :References \"<s10@x>\") :original (:id \"s10@x\" :match nil :excluded nil :filename (\"ROOT/show/10\") :timestamp 1791593160 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"\\011tab \\001 \\\"q\\\" \\\\ end\\n\")) :crypto () :headers (:Subject \"C\u00e9 x\" :From \"\\\"Doe, Jane\\\" <j@x>\" :To \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\" :Cc \"J\u00f6rg <j@y>, a@x\" :Date \"Sat, 10 Oct 2026 00:46:00 +0000\")))"
+   "(:reply-headers (:Subject \"Re: Cé x\" :From \"Me Myself <me@example.org>\" :To \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\" :Cc \"Jörg <j@y>\" :In-reply-to \"<s10@x>\" :References \"<s10@x>\") :original (:id \"s10@x\" :match nil :excluded nil :filename (\"ROOT/show/10\") :timestamp 1791593160 :date_relative \"DATE\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"\\011tab \\001 \\\"q\\\" \\\\ end\\n\")) :crypto () :headers (:Subject \"Cé x\" :From \"\\\"Doe, Jane\\\" <j@x>\" :To \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\" :Cc \"Jörg <j@y>, a@x\" :Date \"Sat, 10 Oct 2026 00:46:00 +0000\")))"
   ]
  },
  "reply -- id:e7@x": {
@@ -711,14 +711,14 @@
   "why": "In-Reply-To stands in for missing References (RFC 5322)",
   "exit": 0,
   "ours": [
-   "{\"reply-headers\": {\"Subject\": \"Re: answer\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"L <l@x>\", \"In-reply-to\": \"<e7@x>\", \"References\": \"<only@x> <e7@x>\"}, \"original\": {\"id\": \"e7@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/reply/7\"], \"timestamp\": 1791593580, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"text\\n\\n> quoted\\n-- \\nsig\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"answer\", \"From\": \"L <l@x>\", \"To\": \"me@example.org\", \"Date\": \"Sat, 10 Oct 2026 00:53:00 +0000\"}}}"
+   "{\"reply-headers\": {\"Subject\": \"Re: answer\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"L <l@x>\", \"In-reply-to\": \"<e7@x>\", \"References\": \"<only@x> <e7@x>\"}, \"original\": {\"id\": \"e7@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/reply/7\"], \"timestamp\": 1791593580, \"date_relative\": \"DATE\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"text\\n\\n> quoted\\n-- \\nsig\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"answer\", \"From\": \"L <l@x>\", \"To\": \"me@example.org\", \"Date\": \"Sat, 10 Oct 2026 00:53:00 +0000\"}}}"
   ]
  },
  "reply --format=sexp -- id:e7@x": {
   "why": "In-Reply-To stands in for missing References (RFC 5322)",
   "exit": 0,
   "ours": [
-   "(:reply-headers (:Subject \"Re: answer\" :From \"Me Myself <me@example.org>\" :To \"L <l@x>\" :In-reply-to \"<e7@x>\" :References \"<only@x> <e7@x>\") :original (:id \"e7@x\" :match nil :excluded nil :filename (\"ROOT/reply/7\") :timestamp 1791593580 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"text\\n\\n> quoted\\n-- \\nsig\\n\")) :crypto () :headers (:Subject \"answer\" :From \"L <l@x>\" :To \"me@example.org\" :Date \"Sat, 10 Oct 2026 00:53:00 +0000\")))"
+   "(:reply-headers (:Subject \"Re: answer\" :From \"Me Myself <me@example.org>\" :To \"L <l@x>\" :In-reply-to \"<e7@x>\" :References \"<only@x> <e7@x>\") :original (:id \"e7@x\" :match nil :excluded nil :filename (\"ROOT/reply/7\") :timestamp 1791593580 :date_relative \"DATE\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"text\\n\\n> quoted\\n-- \\nsig\\n\")) :crypto () :headers (:Subject \"answer\" :From \"L <l@x>\" :To \"me@example.org\" :Date \"Sat, 10 Oct 2026 00:53:00 +0000\")))"
   ]
  }
 }

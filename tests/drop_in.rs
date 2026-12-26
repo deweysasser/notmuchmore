@@ -328,3 +328,151 @@ fn separators_and_spaced_options() {
             .success()
     );
 }
+
+/// With this off, another program owns the file names.
+#[test]
+fn files_keep_their_names_without_flag_sync() {
+    let h = maildir();
+    let config = h.path().join(".notmuch-config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[maildir]\nsynchronize_flags=false\n").unwrap();
+    let file = h.path().join("mail/inbox/cur/1:2,");
+    std::fs::write(&file, mail("1")).unwrap();
+    h.run(&["new"]);
+    h.run(&["tag", "-unread", "+flagged", "*"]);
+    let mut p = h
+        .command(&["restore"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    p.stdin
+        .take()
+        .unwrap()
+        .write_all(b"+replied -- id:1@y\n")
+        .unwrap();
+    assert!(p.wait().unwrap().success());
+    assert_eq!(files(&h, "inbox/cur"), [file]);
+    let args = ["--folder=inbox", "-unread", "+flagged"];
+    assert_eq!(insert(&h, &args, &mail("2")).0, Some(0));
+    assert_eq!(files(&h, "inbox/cur").len(), 1);
+    let new = files(&h, "inbox/new");
+    assert!(
+        new.len() == 1 && !new[0].to_str().unwrap().contains(":2,"),
+        "{new:?}"
+    );
+    assert_eq!(h.count("tag:flagged and not tag:unread"), 1);
+}
+
+#[test]
+fn a_copy_that_cannot_be_read_keeps_its_text() {
+    let h = maildir();
+    let cur = h.path().join("mail/inbox/cur");
+    std::fs::write(cur.join("a"), mail("1")).unwrap();
+    std::fs::write(cur.join("b"), mail("1").replace("body", "extra")).unwrap();
+    h.run(&["new"]);
+    std::fs::set_permissions(cur.join("b"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(cur.join("b")).is_ok() {
+        return; // root can read everything
+    }
+    assert_eq!(
+        h.command(&["reindex", "*"]).output().unwrap().status.code(),
+        Some(1)
+    );
+    assert_eq!(h.count("extra"), 1);
+}
+
+#[test]
+fn a_database_error_asks_the_mail_server_to_try_again() {
+    let h = maildir();
+    let c = rusqlite::Connection::open(h.index()).unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON file BEGIN SELECT RAISE(ABORT, 'x'); END",
+    )
+    .unwrap();
+    assert_eq!(insert(&h, &["--folder=inbox"], &mail("1")).0, Some(75));
+    assert!(files(&h, "").is_empty());
+}
+
+#[test]
+fn show_marks_excluded_mail_and_reports_missing_files() {
+    let h = Home::new(3);
+    let config = h.path().join(".notmuch-config");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[search]\nexclude_tags=deleted\n").unwrap();
+    h.run(&["new"]);
+    h.run(&["tag", "+deleted", "id:1@x"]);
+    let json = h.run(&["show", "--format=json", "id:0@x"]);
+    assert_eq!(json.matches("\"excluded\": true").count(), 1, "{json}");
+    let text = h.run(&["show", "--entire-thread=true", "id:0@x"]);
+    assert_eq!(text.matches(" excluded:1 ").count(), 1, "{text}");
+
+    std::fs::remove_file(h.path().join("mail/f2/cur/000002:2,S")).unwrap();
+    let out = h.command(&["show", "*"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("word0"));
+}
+
+#[test]
+fn compact_waits_for_a_writer() {
+    let h = Home::new(3);
+    h.run(&["new"]);
+    let lock = notmuchmore::lock::Lock::open(&h.path().join("mail/.notmuch")).unwrap();
+    let guard = lock.acquire().unwrap();
+    let mut p = h.command(&["compact", "--quiet"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(p.try_wait().unwrap().is_none());
+    drop(guard);
+    assert!(p.wait().unwrap().success());
+}
+
+/// `new` may see a file before `insert` has stored its tags.
+#[test]
+fn insert_and_new_at_once() {
+    let h = maildir();
+    std::thread::scope(|s| {
+        for part in 0..3 {
+            let h = &h;
+            s.spawn(move || {
+                for i in 0..20 {
+                    let text = mail(&format!("{part}-{i}")).replace("body", "common");
+                    assert_eq!(insert(h, &["--folder=inbox", "+mine"], &text).0, Some(0));
+                }
+            });
+        }
+        s.spawn(|| {
+            for _ in 0..40 {
+                h.run(&["new", "--quiet"]);
+            }
+        });
+    });
+    assert_eq!((h.count("tag:mine"), h.count("*")), (60, 60));
+    h.check();
+}
+
+#[test]
+fn the_largest_part_of_a_thread_keeps_its_number() {
+    let h = Home::new(4);
+    h.run(&["new"]);
+    let thread = |id: &str| h.run(&["search", "--output=threads", id]);
+    let old = thread("id:0@x");
+    let edit = |from: &str, to: &str| {
+        let file = h.path().join("mail/f3/cur/000003:2,S");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from));
+        std::fs::write(&file, text.replace(from, to)).unwrap();
+        h.run(&["reindex", "id:3@x"]);
+    };
+    edit("References: <0@x>\n", "");
+    assert_eq!(["id:0@x", "id:1@x", "id:2@x"].map(thread), [&*old; 3]);
+    assert_ne!(thread("id:3@x"), old);
+    // The same links with another parent.
+    let depth = || {
+        let text = h.run(&["show", "--entire-thread=true", "id:3@x"]);
+        let at = text.split("id:3@x depth:").nth(1).unwrap();
+        at[..1].to_owned()
+    };
+    edit("Subject: s3\n", "Subject: s3\nReferences: <0@x> <1@x>\n");
+    assert_eq!(depth(), "2");
+    edit("<1@x>\n", "<1@x>\nIn-Reply-To: <0@x>\n");
+    assert_eq!(depth(), "1");
+}

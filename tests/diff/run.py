@@ -259,6 +259,18 @@ class Side:
                       lambda m: m[1] + b"T%d" % seen.setdefault(m[2], len(seen)), out, flags=re.M)
 
 
+def undated(text):
+    """Dates change their form as they age, so pinned output has a mark instead."""
+    months = "January|February|March|April|May|June|July|August|September|October|November|December"
+    return re.sub(r"\b(?:(?:%s) \d\d|\d{4}-\d\d-\d\d)(?![\w-]| \d{4})" % months, "DATE", text)
+
+
+def build_program():
+    """An old binary would pass without testing anything."""
+    root = os.path.join(HERE, "../..")
+    subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=root, check=True)
+
+
 class Diff:
     def __init__(self, ref, ours, verbose):
         self.ref, self.ours, self.verbose = ref, ours, verbose
@@ -282,7 +294,7 @@ class Diff:
             self.expected += 1
             return False
         name = " ".join(args)
-        ours = b.decode("utf-8", "backslashreplace").splitlines()
+        ours = undated(b.decode("utf-8", "backslashreplace")).splitlines()
         rule = self.allowed.get(name)
         if rule and (rule["exit"], rule["ours"]) == (o[0], ours):
             self.expected += 1
@@ -315,6 +327,7 @@ def main():
     p.add_argument("--found", metavar="FILE", help="write new differences here, in the form of allowed.json")
     a = p.parse_args()
     ref = os.environ.get("NOTMUCH_REF") or sys.exit("Set NOTMUCH_REF to a notmuch binary.")
+    build_program()
     base = tempfile.mkdtemp(prefix="nmdiff", dir=os.environ.get("NMDIFF_TMP"))
     try:
         # With shared (hard-linked) mail, renaming files is still safe.
@@ -340,13 +353,14 @@ def main():
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print("%d same, %d allowed, %d different" % (d.same, d.expected, len(d.bad)))
-    if not a.mail and not a.only:
-        for name in d.allowed.keys() - d.used:
+    unused = d.allowed.keys() - d.used if not a.mail and not a.only else []
+    if unused:
+        for name in unused:
             print("UNUSED rule: %s (%s)" % (name, d.allowed[name]["why"]))
     if a.found:
         with open(a.found, "w") as f:
             json.dump(d.found, f, indent=1, ensure_ascii=False)
-    sys.exit(bool(d.bad))
+    sys.exit(bool(d.bad or unused))
 
 
 def synthetic(d):
