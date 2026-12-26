@@ -5,8 +5,9 @@
 //! and cannot get back in ahead of them.
 
 use crate::error::{IoContext, Result};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::ErrorKind;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,21 +19,33 @@ pub struct Lock {
     dir: PathBuf,
 }
 
+/// Opens a file of the index for writing, creating it if needed.
+///
+/// The index holds the text of private mail, so its files are private too. But
+/// a directory its group can write is meant to be shared, and then the group
+/// must be able to write the files, whatever the umask of who creates them.
+pub fn open_shared(dir: &Path, name: &str) -> Result<File> {
+    let path = dir.join(name);
+    let mut options = OpenOptions::new();
+    options.write(true).mode(0o600);
+    match options.clone().create_new(true).open(&path) {
+        Ok(f) => {
+            if dir.metadata().at(dir)?.permissions().mode() & 0o020 != 0 {
+                f.set_permissions(Permissions::from_mode(0o660)).at(&path)?;
+            }
+            Ok(f)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => options.open(&path).at(&path),
+        Err(e) => Err(e).at(&path),
+    }
+}
+
 /// Releases the lock when dropped.
 pub struct Guard<'a>(&'a Lock);
 
 impl Lock {
     pub fn open(dir: &Path) -> Result<Self> {
-        let open = |name: &str| {
-            let path = dir.join(name);
-            OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .at(&path)
-        };
+        let open = |name: &str| open_shared(dir, name);
         Ok(Lock {
             next: open("lock.next")?,
             write: open("lock.write")?,

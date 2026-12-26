@@ -361,7 +361,7 @@ fn tag_line(text: &[u8], format: Format) -> Result<Option<(String, Vec<TagOp>)>>
     let Some(line) = tagop::parse_line(text)? else {
         return Ok(None);
     };
-    match query::parse(line.query, &[])?.node {
+    match query::parse(line.query, &Default::default())?.node {
         Node::Ids(mut ids) if ids.len() == 1 => Ok(Some((ids.remove(0), line.ops))),
         _ => Err(Error::msg(format!("not an id query: {}", line.query))),
     }

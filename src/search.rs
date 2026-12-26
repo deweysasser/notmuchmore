@@ -5,6 +5,7 @@ use crate::error::Result;
 use crate::query::{Node, id_term};
 use crate::reldate;
 use crate::set::Set;
+pub use crate::store::thread_name;
 use crate::store::{FilePath, MessageId, Tag, files_of, tags_of};
 use chrono::Local;
 use rusqlite::Connection;
@@ -76,10 +77,6 @@ pub fn sanitize(s: &str) -> String {
         .collect()
 }
 
-pub fn thread_name(id: i64) -> String {
-    format!("{id:016x}")
-}
-
 impl<'a> Search<'a> {
     pub fn new(
         c: &'a Connection,
@@ -87,14 +84,9 @@ impl<'a> Search<'a> {
         exclude: Exclude,
         exclude_tags: &[String],
     ) -> Result<Self> {
-        let mut mentioned = Vec::new();
-        node.mentioned_tags(&mut mentioned);
         let mut excluded = Set::default();
         if exclude != Exclude::False {
-            for tag in exclude_tags
-                .iter()
-                .filter(|t| !mentioned.contains(&t.as_str()))
-            {
+            for tag in exclude_tags.iter().filter(|t| !node.mentions(t)) {
                 excluded.or(&Node::Tag(tag.clone()).matches(c)?);
             }
         }
@@ -553,7 +545,15 @@ mod tests {
     ];
 
     fn ids(s: &Store, q: &str) -> String {
-        let node = query::parse(q, &["List".into()]).unwrap().node;
+        let node = query::parse(
+            q,
+            &query::Scope {
+                headers: vec!["List".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .node;
         s.read(|c| {
             let mut out: Vec<String> = Vec::new();
             Search::new(c, &node, Exclude::False, &[])?.messages(Window::default(), |_, mid| {
@@ -599,7 +599,12 @@ mod tests {
             for oldest in [true, false] {
                 let get = |q: &str| -> Result<Vec<(i64, i64)>> {
                     let mut out = Vec::new();
-                    let mut s = Search::new(c, &query::parse(q, &[])?.node, Exclude::False, &[])?;
+                    let mut s = Search::new(
+                        c,
+                        &query::parse(q, &Default::default())?.node,
+                        Exclude::False,
+                        &[],
+                    )?;
                     s.oldest_first = oldest;
                     s.each(|id, thread| {
                         out.push((id, thread));
@@ -683,7 +688,7 @@ mod tests {
 
     fn lines(s: &Store, q: &str, exclude: Exclude, w: Window) -> Vec<String> {
         s.read(|c| {
-            let node = query::parse(q, &[]).unwrap().node;
+            let node = query::parse(q, &Default::default()).unwrap().node;
             let search = Search::new(c, &node, exclude, &["deleted".into()])?;
             let mut out = Vec::new();
             search.summaries(w, (", ", "| "), |s| {
@@ -744,7 +749,7 @@ mod tests {
         let (_d, s) = store(MAIL);
         s.read(|c| {
             let q = |t: &str| {
-                let node = query::parse(t, &[]).unwrap().node;
+                let node = query::parse(t, &Default::default()).unwrap().node;
                 Search::new(c, &node, Exclude::True, &["deleted".into()]).unwrap()
             };
             assert_eq!(

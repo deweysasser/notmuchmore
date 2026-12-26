@@ -27,6 +27,12 @@ exclude_tags=deleted;spam;
 synchronize_flags={sync}
 [index]
 header.List=List-Id
+[query]
+mine=tag:inbox and from:alice
+nested=query:mine or wizard
+[squery]
+both=(macro (t s) (and (tag ,t) (subject ,s)))
+plain=(tag inbox)
 """
 
 
@@ -135,6 +141,35 @@ QUERIES = [
     "tag:inbox not tag:flagged tag:replied", "tag:inbox and not tag:flagged tag:replied",
     "not tag:flagged wizard", "wizard not fox tag:flagged", "is:flagged tag:inbox", "id:a1@x mid:a2@x", "tag:inbox -tag:flagged wizard",
     "wizard-*", "wiz-*", "https://ex.com/" + "z" * 70 + "/view", "ex.com view", "subject:dated", "subject:café header", "中文", "attachment:fwd.eml", "attachment:signature.asc", "tag:attachment", "tag:signed", "signedtext",
+]
+
+# Terms that need more than one index lookup, and queries in queries.
+QUERIES += [
+    "tag:/^in/", "tag:/IN/", "tag:/^(inbox|flagged)$/", 'tag:"/^(inbox|flagged)$/"', "tag:/x", "tag:/[/", "is:/flag/", "mid:/^a[12]@/",
+    "id:/a1/", "from:/Smith/", "from:/smith/", 'from:"/Alice S/"', "subject:/etail/", "subject:/^Re:/", 'subject:"/^$/"', "path:/INB/",
+    "path:/^mh$/", "folder:/^INBOX$/", "folder:/cur/", "property:/a/", "not tag:/e/", "tag:inbox and not tag:/^fla/",
+    "date:2026-12-01..", "date:..2026-12-05", "date:2026-12-01..2026-12-05", "date:2026-12-03", "date:2026-12", "date:@0..@5",
+    "date:1970", "date:..", "date:2026-12-05..2026-12-01", "date:garbage", "date:2026..!", "date:dec", "not date:2026", "0..5",
+    "1796083200..", "..1796083200", "date:2026-12-02_10:00..2026-12-04_12:00", "date:2020-01-01..5y",
+    "lastmod:0..", "query:mine", "query:nested", "query:mine and tag:flagged", "not query:mine",
+    "thread:{from:bob}", 'thread:"{from:bob or from:carol}"', "thread:{tag:none}", 'thread:"{from:bob}" and from:alice', "not thread:{from:bob}",
+    "running NEAR wizard", "quick NEAR/1 fox", "quick NEAR/2 fox", "fox NEAR/2 quick", "fox ADJ/2 quick", "quick ADJ/2 fox", "quick ADJ/1 fox",
+    "quick ADJ fox", "quick near fox", "quick NEAR/1 brown NEAR/1 fox", "fox ADJ/1 brown ADJ/1 quick", "quick ADJ/1 brown ADJ/1 fox", "fox near",
+    'subject:"(plans or attach)"', 'subject:"(plans and not detailed)"', 'from:"(alice or bob)"', 'subject:"(running detailed)"',
+]
+SEXP = [
+    "()", "(and)", "(or)", "(not)", "*", "wizard", "Wizard", '"wizards"', "wizards", '"quick brown"', "quick-brown", "(starts-with wiz)", "(tag inbox)", "(tag inbox flagged)",
+    "(tag (or inbox flagged))", "(tag (not inbox))", "(tag *)", "(not (tag *))", "(tag (starts-with in))", "(tag (rx ^in))", "(tag (regex e))", "(is unread)",
+    "(and (tag inbox) (from bob))", "(or (tag flagged) (from bob))", "(not (tag inbox) (tag flagged))", "(from alice)", "(from Alice)", '(from "Alice Smith")',
+    "(from (rx Smith))", "(from *)", "(subject *)", "(not (subject *))", "(to *)", "(not (to *))", "(attachment *)", "(attachment report)", "(attachment (starts-with rep))",
+    "(mimetype text)", "(mimetype application/pdf text/html)", "(mimetype *)", "(body wizard)", "(body *)", "(subject running)", '(subject "running")', "(subject (starts-with run))",
+    '(subject (rx "^Re:"))', "(id a1@x a2@x)", "(id (starts-with a))", "(mid (rx ^a1@))", "(id)", "(tag)", "(path INBOX/cur)", '(path "INBOX/**")', "(path (rx mh))", '(path "")',
+    "(folder INBOX mh)", '(folder "")', "(folder (rx INB))", "(folder (starts-with INB))", "(property a=b)", "(thread (of (from bob)))", "(thread (matching (from bob) (to me)))",
+    "(tag (of (id a1@x)))", "(folder (of (id a1@x)))", "(subject (of (id b1@x)))", "(from (matching (id a1@x)))", "(to (matching (id a1@x)))", "(attachment (of (id mime@x)))",
+    "(mimetype (of (id mime@x)))", "(id (of (id a1@x)))", "(date 2026)", "(date 2026-12-01 2026-12-05)", '(date 2026-12-01 "")', "(date * 2026-12-05)", "(date 1 2 3)", "(date x)",
+    "(lastmod 0 *)", '(infix "tag:inbox and from:bob")', "(query mine)", "(query nested)", "(plain)", "(both inbox running)", "(both inbox)",
+    "(List dev)", "(List *)", "(not (List *))", "(List (starts-with de))", "(bogus x)", "(", ")", "(tag", '(tag "in', "((tag inbox))", "(body (rx x))", "(and (tag inbox) (infix \"wizard\"))",
+    '(tag "in\\"box")', "(date)", "(and wizard (not (from bob)))", "(to me@example.org)", "(thread *)", "(subject (and running detailed))", "(infix \"tag:\")",
 ]
 
 
@@ -276,6 +311,11 @@ def synthetic(d):
         d.check(["count", "--", q])
         d.check(["search", "--output=messages", "--format=json", "--", q])
         d.check(["search", "--", q])
+    for q in SEXP:
+        d.check(["count", "--query=sexp", "--", q])
+        d.check(["search", "--query=sexp", "--output=messages", "--format=json", "--", q])
+    d.check(["search", "sexp:(tag inbox)"])
+    d.check(["search", 'sexp:"(and (tag inbox) (from bob))" or tag:flagged'])
     for o in ("--exclude=false", "--exclude=all", "--exclude=flag", "--sort=oldest-first", "--format=json"):
         for q in ("*", "tag:inbox", "from:bob", "id:a1@x"):
             d.check(["search", o, "--", q])

@@ -1,7 +1,7 @@
 //! The index: one SQLite database holding relations and full text (§4, §12).
 
 use crate::error::{Error, IoContext, Result};
-use crate::lock::Lock;
+use crate::lock::{Lock, open_shared};
 use crate::message::{COLUMNS, Doc};
 use rusqlite::config::DbConfig;
 use rusqlite::{
@@ -9,7 +9,7 @@ use rusqlite::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -189,15 +189,8 @@ impl Store {
                 .create(dir)
                 .at(dir)?;
         }
-        // The index holds the text of private mail. SQLite gives its other
-        // files the mode of this one.
-        let path = dir.join(FILE_NAME);
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)
-            .at(&path)?;
+        // SQLite gives its other files the mode of this one.
+        open_shared(dir, FILE_NAME)?;
         let mut store = Self::connect(dir)?;
         let _guard = store.lock.acquire()?;
         if !store.has_tables()? {
@@ -340,6 +333,11 @@ pub fn revision(c: &Connection) -> Result<(String, i64)> {
 
 fn meta<T: rusqlite::types::FromSql>(c: &Connection, key: &str) -> Result<T> {
     Ok(c.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))?)
+}
+
+/// How queries and output write a thread.
+pub fn thread_name(id: i64) -> String {
+    format!("{id:016x}")
 }
 
 /// Every file of a message, in stable order.

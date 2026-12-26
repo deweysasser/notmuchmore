@@ -4,12 +4,20 @@
 //! worst with `tag`, so in doubt a term matches nothing rather than everything.
 
 use crate::error::{Error, Result};
+use crate::fields::{self, By, Key, Pattern, Test};
 use crate::set::Set;
 use crate::text::{self, Word};
+use crate::when;
+use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension, ToSql};
+use std::collections::BTreeMap;
 
 /// Nesting allowed in a query, so that parsing cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
+/// Queries inside queries, such as saved ones.
+const MAX_LEVEL: usize = 20;
+/// How far apart words can be for `NEAR` and `ADJ`.
+const NEAR: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Node {
@@ -23,9 +31,51 @@ pub enum Node {
     Tag(String),
     Ids(Vec<String>),
     Thread(i64),
-    Path { dir: String, below: bool },
+    Path {
+        dir: String,
+        below: bool,
+    },
     Folder(String),
     Property(String, String),
+    /// A stored value for which a test holds.
+    Stored(Key, Test),
+    /// Inclusive bounds.
+    Date(i64, i64),
+    /// Inclusive bounds; negative ones count back from the last change.
+    Changed(i64, i64),
+    Near(Near),
+    HasWords(Field),
+    /// Shares a value with some message that matches.
+    Sharing(By, Box<Node>),
+}
+
+/// Words near each other. The first and the last are at most `span` apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Near {
+    pub field: Field,
+    pub words: Vec<String>,
+    pub span: i64,
+    pub ordered: bool,
+}
+
+/// What a query's meaning depends on besides its text.
+#[derive(Debug, Clone)]
+pub struct Scope {
+    /// User-defined prefixes.
+    pub headers: Vec<String>,
+    /// Settings `query.*` and `squery.*`, by full name.
+    pub saved: BTreeMap<String, String>,
+    pub now: DateTime<Local>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Scope {
+            headers: Vec::new(),
+            saved: BTreeMap::new(),
+            now: Local::now(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,18 +107,23 @@ enum Token {
     /// A `-` before a term: covers only that one.
     Minus,
     Star,
+    /// `NEAR` or `ADJ`, as written, with its distance.
+    Near {
+        text: String,
+        distance: i64,
+        ordered: bool,
+    },
     /// A term, with the prefix it was written with.
     Term(Option<String>, Node),
 }
 
 struct Lexer<'a> {
     rest: &'a str,
-    headers: &'a [String],
+    scope: &'a Scope,
+    /// Where words without a prefix are looked for.
+    field: Field,
+    level: usize,
     warnings: Vec<String>,
-}
-
-fn unsupported(what: &str) -> Error {
-    Error::msg(format!("Error: {what} is not supported yet."))
 }
 
 /// Reads a quoted string after its opening quote; `""` stands for a quote.
@@ -99,8 +154,13 @@ fn take<'a>(rest: &mut &'a str, stop: impl Fn(char) -> bool) -> &'a str {
     word
 }
 
+/// A piece of a query, for a message about it.
+pub(crate) fn shown(text: &str) -> String {
+    crate::search::sanitize(&text.chars().take(100).collect::<String>())
+}
+
 /// Finds `text`, as a phrase if it has several words.
-fn text_node(field: Field, text: &str, is_quoted: bool) -> Node {
+pub(crate) fn text_node(field: Field, text: &str, is_quoted: bool) -> Node {
     let words: Vec<Word> = text::words(text).unwrap_or_default();
     if words.is_empty() {
         return Node::Nothing;
@@ -119,8 +179,49 @@ fn text_node(field: Field, text: &str, is_quoted: bool) -> Node {
     })
 }
 
-fn is_regex(v: &str) -> bool {
-    v.len() > 1 && v.starts_with('/') && v.ends_with('/')
+/// The column of a built-in text prefix.
+pub(crate) fn text_field(prefix: &str, scope: &Scope) -> Option<Field> {
+    Some(match prefix {
+        "body" => Field::Column("c_body"),
+        "from" => Field::Column("c_from"),
+        "to" => Field::Column("c_to"),
+        "subject" => Field::Column("c_subject"),
+        "attachment" => Field::Column("c_attachment"),
+        "mimetype" => Field::Column("c_mimetype"),
+        p if scope.headers.iter().any(|h| h == p) => Field::Header(p.to_owned()),
+        _ => return None,
+    })
+}
+
+/// `path:x`, and `path:x/**` for everything below.
+pub(crate) fn path_node(value: &str) -> Node {
+    let trimmed = value.strip_suffix('/').unwrap_or(value);
+    match trimmed.strip_suffix("**") {
+        Some("") => Node::Path {
+            dir: String::new(),
+            below: true,
+        },
+        Some(d) if d.ends_with('/') => Node::Path {
+            dir: d[..d.len() - 1].to_owned(),
+            below: true,
+        },
+        _ => Node::Path {
+            dir: trimmed.to_owned(),
+            below: false,
+        },
+    }
+}
+
+/// `lastmod:` bounds.
+pub(crate) fn changed(from: &str, to: &str) -> Result<Node> {
+    let bound = |t: &str, open: i64| {
+        if t.is_empty() {
+            return Ok(open);
+        }
+        t.parse()
+            .map_err(|_| Error::msg(format!("Error: bad 'lastmod:' bound '{t}'.")))
+    };
+    Ok(Node::Changed(bound(from, 0)?, bound(to, i64::MAX)?))
 }
 
 impl Lexer<'_> {
@@ -130,23 +231,10 @@ impl Lexer<'_> {
         if node == Node::Nothing && !text.is_empty() {
             self.warnings.push(format!(
                 "Warning: '{}' matches nothing, because it has no words or one that is too long.",
-                crate::search::sanitize(text)
+                shown(text)
             ));
         }
         node
-    }
-
-    fn field(&self, prefix: &str) -> Option<Field> {
-        Some(match prefix {
-            "body" => Field::Column("c_body"),
-            "from" => Field::Column("c_from"),
-            "to" => Field::Column("c_to"),
-            "subject" => Field::Column("c_subject"),
-            "attachment" => Field::Column("c_attachment"),
-            "mimetype" => Field::Column("c_mimetype"),
-            p if self.headers.iter().any(|h| h == p) => Field::Header(p.to_owned()),
-            _ => return None,
-        })
     }
 
     fn tokens(&mut self) -> Result<Vec<Token>> {
@@ -171,7 +259,7 @@ impl Lexer<'_> {
                 '"' => {
                     self.rest = tail;
                     let phrase = quoted(&mut self.rest);
-                    let node = self.text(Field::Any, &phrase, true);
+                    let node = self.text(self.field.clone(), &phrase, true);
                     out.push(Token::Term(None, node));
                     continue;
                 }
@@ -217,24 +305,34 @@ impl Lexer<'_> {
             "not" => return Ok(Token::Not),
             _ => {}
         }
-        for op in ["near", "adj"] {
-            let distance = lower
-                .strip_prefix(op)
-                .map(|r| r.strip_prefix('/').unwrap_or(r));
-            // Only upper case, as `near` is also an ordinary word.
-            if distance.is_some_and(|d| d.bytes().all(|b| b.is_ascii_digit()))
-                && word.starts_with(char::is_uppercase)
-            {
-                return Err(unsupported(&op.to_uppercase()));
+        for (op, ordered) in [("near", false), ("adj", true)] {
+            let distance = match lower.strip_prefix(op) {
+                Some("") => Some(NEAR),
+                Some(d) => d.strip_prefix('/').and_then(|d| d.parse().ok()),
+                None => None,
+            };
+            if let Some(distance) = distance.filter(|d| (1..=10_000).contains(d)) {
+                return Ok(Token::Near {
+                    text: word.to_owned(),
+                    distance,
+                    ordered,
+                });
             }
         }
         if let Some((a, b)) = word.split_once("..")
             && (a.len() + b.len() > 0)
             && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit())
         {
-            return Err(unsupported("a timestamp range"));
+            let bound = |t: &str, open| if t.is_empty() { Ok(open) } else { t.parse() };
+            let (Ok(a), Ok(b)) = (bound(a, i64::MIN), bound(b, i64::MAX)) else {
+                return Err(Error::msg(format!("Error: bad time range '{word}'.")));
+            };
+            return Ok(Token::Term(None, Node::Date(a, b)));
         }
-        Ok(Token::Term(None, self.text(Field::Any, word, false)))
+        Ok(Token::Term(
+            None,
+            self.text(self.field.clone(), word, false),
+        ))
     }
 
     /// Reads the value of a known prefix, or returns `None`.
@@ -243,12 +341,9 @@ impl Lexer<'_> {
             "tag", "is", "id", "mid", "thread", "path", "folder", "property", "query", "sexp",
             "date", "lastmod",
         ];
-        let field = self.field(name);
+        let field = text_field(name, self.scope);
         if field.is_none() && !known.contains(&name) {
             return Ok(None);
-        }
-        if matches!(name, "query" | "sexp" | "date" | "lastmod") {
-            return Err(unsupported(&format!("'{name}:'")));
         }
         // `self.rest` outlives this call, so take the value from it.
         self.rest = &self.rest[self.rest.len() - after.len()..];
@@ -265,47 +360,56 @@ impl Lexer<'_> {
         } else {
             take(&mut self.rest, |c| c.is_whitespace() || c == ')').to_owned()
         };
-        let regexes = matches!(
-            name,
-            "tag" | "is" | "mid" | "from" | "subject" | "path" | "folder" | "property"
-        );
-        if regexes && is_regex(&value) {
-            return Err(unsupported("a regular expression"));
+        let key = match name {
+            "tag" | "is" => Some(Key::Tag),
+            "mid" => Some(Key::Id),
+            "from" => Some(Key::From),
+            "subject" => Some(Key::Subject),
+            "path" => Some(Key::Path),
+            "folder" => Some(Key::Folder),
+            _ => None,
+        };
+        if let Some(key) = key.filter(|_| is_regex_start(&value)) {
+            let inner = value[1..].strip_suffix('/').ok_or_else(|| {
+                Error::msg(format!(
+                    "Error: '{name}:{value}' lacks the final '/' of a regular expression. \
+                     Put it in quotes if it contains spaces or parentheses."
+                ))
+            })?;
+            return Ok(Some(Node::Stored(key, Test::Regex(Pattern::new(inner)?))));
         }
         if let Some(field) = field {
             return Ok(Some(self.text_value(field, &value, is_quoted)?));
         }
-        let trimmed = value.strip_suffix('/').unwrap_or(&value);
         Ok(Some(match name {
-            "path" => match trimmed.strip_suffix("**") {
-                Some("") => Node::Path {
-                    dir: String::new(),
-                    below: true,
-                },
-                Some(d) if d.ends_with('/') => Node::Path {
-                    dir: d[..d.len() - 1].to_owned(),
-                    below: true,
-                },
-                _ => Node::Path {
-                    dir: trimmed.to_owned(),
-                    below: false,
-                },
+            "path" => path_node(&value),
+            "folder" => Node::Folder(value.strip_suffix('/').unwrap_or(&value).to_owned()),
+            "date" => {
+                let (a, b) = when::range(&value, self.scope.now)?;
+                Node::Date(a, b)
+            }
+            "lastmod" => match value.split_once("..") {
+                Some((a, b)) => changed(a, b)?,
+                None if value.is_empty() => {
+                    return Err(Error::msg("Error: 'lastmod:' needs a range."));
+                }
+                None => changed(&value, &value)?,
             },
-            "folder" => Node::Folder(trimmed.to_owned()),
+            "query" => self.saved(&value)?,
+            "sexp" => crate::sexp::parse_at(&value, self.scope, self.level + 1)?,
             _ if value.is_empty() => Node::Nothing,
             "tag" | "is" => Node::Tag(value),
             "id" | "mid" => Node::Ids(vec![value]),
-            "thread" if value.starts_with('{') => return Err(unsupported("'thread:{...}'")),
-            "thread" => {
-                let ok = value.len() == 16
-                    && value
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-                match i64::from_str_radix(&value, 16) {
-                    Ok(id) if ok => Node::Thread(id),
-                    _ => Node::Nothing,
-                }
+            "thread" if value.starts_with('{') => {
+                let inner = value[1..].strip_suffix('}').ok_or_else(|| {
+                    Error::msg(
+                        "Error: 'thread:{' lacks its '}'. Put it in quotes if it contains spaces.",
+                    )
+                })?;
+                let node = self.nested(inner, Field::Any)?;
+                Node::Sharing(By::Key(Key::Thread), Box::new(node))
             }
+            "thread" => fields::thread_id(&value).map_or(Node::Nothing, Node::Thread),
             _ => match value.split_once('=') {
                 Some((k, v)) => Node::Property(k.to_owned(), v.to_owned()),
                 None => Node::Nothing,
@@ -319,18 +423,94 @@ impl Lexer<'_> {
             return Ok(self.text(field, value, is_quoted));
         };
         let inner = inner.strip_suffix(')').unwrap_or(inner);
-        if inner.contains(['(', ')', '"', ':']) {
-            return Err(unsupported("a nested query inside a prefix"));
-        }
-        let mut all = Vec::new();
-        for w in inner.split_whitespace() {
-            if ["and", "or", "not", "xor"].contains(&w.to_ascii_lowercase().as_str()) {
-                return Err(unsupported("an operator inside a prefix"));
-            }
-            all.push(self.text(field.clone(), w, false));
-        }
-        Ok(join(all, true))
+        self.nested(inner, field)
     }
+
+    /// A query inside this one.
+    fn nested(&mut self, text: &str, field: Field) -> Result<Node> {
+        let q = parse_at(text, self.scope, field, self.level + 1)?;
+        self.warnings.extend(q.warnings);
+        Ok(q.node)
+    }
+
+    /// `query:name`. An unknown one is an error: with `tag`, matching nothing
+    /// or everything instead could go unnoticed.
+    fn saved(&mut self, name: &str) -> Result<Node> {
+        let text = saved_query(self.scope, name)?;
+        self.nested(text, Field::Any)
+    }
+}
+
+/// The text of a saved query.
+pub(crate) fn saved_query<'a>(scope: &'a Scope, name: &str) -> Result<&'a str> {
+    scope
+        .saved
+        .get(&format!("query.{name}"))
+        .map(String::as_str)
+        .ok_or_else(|| Error::msg(format!("Error: there is no saved query named '{name}'.")))
+}
+
+/// Joins `a NEAR b` into one term. Without a plain word on both sides these
+/// are ordinary words.
+fn join_near(tokens: Vec<Token>, field: &Field) -> Result<Vec<Token>> {
+    let word = |t: Option<&Token>| match t {
+        Some(Token::Term(None, Node::Text(t))) if t.words.len() == 1 && !t.prefix => {
+            Some(t.words[0].clone())
+        }
+        _ => None,
+    };
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let Token::Near {
+            text,
+            distance,
+            ordered,
+        } = &tokens[i]
+        else {
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        };
+        let (Some(a), Some(b)) = (word(out.last()), word(tokens.get(i + 1))) else {
+            if text.starts_with(char::is_uppercase) && text != "Near" && text != "Adj" {
+                return Err(Error::msg(format!(
+                    "Error: '{text}' needs a single word on each side."
+                )));
+            }
+            out.push(Token::Term(None, text_node(field.clone(), text, false)));
+            i += 1;
+            continue;
+        };
+        out.pop();
+        let (mut words, mut far) = (vec![a, b], *distance);
+        i += 2;
+        while let Some(Token::Near {
+            distance,
+            ordered: same,
+            ..
+        }) = tokens.get(i)
+            && let Some(w) = word(tokens.get(i + 1))
+        {
+            if same != ordered {
+                return Err(Error::msg("Error: NEAR and ADJ cannot be mixed."));
+            }
+            words.push(w);
+            far = far.max(*distance);
+            i += 2;
+        }
+        out.push(Token::Term(
+            None,
+            Node::Near(Near {
+                field: field.clone(),
+                // The reference lets each further word widen the window.
+                span: far + words.len() as i64 - 2,
+                words,
+                ordered: *ordered,
+            }),
+        ));
+    }
+    Ok(out)
 }
 
 fn is_regex_start(v: &str) -> bool {
@@ -507,8 +687,17 @@ fn lone_id(text: &str) -> Option<&str> {
     (!is_quoted).then_some(id)
 }
 
-/// Parses a query. `headers` are the user-defined prefixes.
-pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
+/// Parses a query.
+pub fn parse(text: &str, scope: &Scope) -> Result<Query> {
+    parse_at(text, scope, Field::Any, 0)
+}
+
+pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) -> Result<Query> {
+    if level > MAX_LEVEL {
+        return Err(Error::msg(
+            "Error: queries are nested too deeply. Does a saved query use itself?",
+        ));
+    }
     if matches!(text.trim(), "" | "*") {
         return Ok(Query {
             node: Node::All,
@@ -523,10 +712,12 @@ pub fn parse(text: &str, headers: &[String]) -> Result<Query> {
     }
     let mut lexer = Lexer {
         rest: text,
-        headers,
+        scope,
+        field: field.clone(),
+        level,
         warnings: Vec::new(),
     };
-    let mut tokens = lexer.tokens()?;
+    let mut tokens = join_near(lexer.tokens()?, &field)?;
     // Drop every `)` that closes nothing.
     let mut open = 0usize;
     tokens.retain(|t| match t {
@@ -591,7 +782,7 @@ pub fn id_term(id: &str) -> String {
 
 impl Node {
     /// Whether a term that cannot match anything is negated.
-    fn negates_nothing(&self, negated: bool) -> bool {
+    pub(crate) fn negates_nothing(&self, negated: bool) -> bool {
         match self {
             Node::Nothing => negated,
             Node::And(v) | Node::Or(v) => v.iter().any(|n| n.negates_nothing(negated)),
@@ -601,14 +792,16 @@ impl Node {
         }
     }
 
-    /// Tags named anywhere in the query, even negated (EXC-1).
-    pub fn mentioned_tags<'a>(&'a self, out: &mut Vec<&'a str>) {
+    /// Whether the query names a tag, even negated (EXC-1). Wildcards and
+    /// queries about other messages do not count.
+    pub fn mentions(&self, tag: &str) -> bool {
         match self {
-            Node::Tag(t) => out.push(t),
-            Node::And(v) | Node::Or(v) => v.iter().for_each(|n| n.mentioned_tags(out)),
-            Node::Xor(a, b) => [a, b].iter().for_each(|n| n.mentioned_tags(out)),
-            Node::Not(n) => n.mentioned_tags(out),
-            _ => {}
+            Node::Tag(t) => t == tag,
+            Node::Stored(Key::Tag, t @ Test::Regex(_)) => t.accepts(tag.as_bytes()),
+            Node::And(v) | Node::Or(v) => v.iter().any(|n| n.mentions(tag)),
+            Node::Xor(a, b) => a.mentions(tag) || b.mentions(tag),
+            Node::Not(n) => n.mentions(tag),
+            _ => false,
         }
     }
 
@@ -699,6 +892,24 @@ impl Node {
                 &[&f.as_bytes()],
             ),
             Node::Property(k, v) => ids("msg", "property WHERE key = ? AND value = ?", &[k, v]),
+            Node::Stored(key, test) => fields::matching(c, *key, test),
+            Node::Date(a, b) => ids(
+                "id",
+                "message INDEXED BY message_ts WHERE ghost = 0 AND ts BETWEEN ? AND ?",
+                &[a, b],
+            ),
+            Node::Changed(a, b) => {
+                let last = crate::store::revision(c)?.1;
+                let real = |n: &i64| if *n < 0 { last + n } else { *n };
+                ids(
+                    "id",
+                    "message INDEXED BY message_lastmod WHERE ghost = 0 AND lastmod BETWEEN ? AND ?",
+                    &[&real(a), &real(b)],
+                )
+            }
+            Node::Near(n) => n.matches(c),
+            Node::HasWords(f) => fields::with_words(c, f),
+            Node::Sharing(by, n) => fields::sharing(c, by, &n.matches(c)?),
         }
     }
 
@@ -725,15 +936,44 @@ impl Node {
     }
 }
 
+impl Field {
+    /// The FTS5 column filter, and what each of its tokens starts with.
+    fn fts(&self) -> (Option<&str>, String) {
+        match self {
+            Field::Any => (None, String::new()),
+            Field::Column(c) => (Some(c), String::new()),
+            Field::Header(h) => (Some("c_header"), format!("{h}:")),
+        }
+    }
+}
+
+impl Near {
+    fn matches(&self, c: &Connection) -> Result<Set> {
+        let (column, name) = self.field.fts();
+        let terms: Vec<String> = self.words.iter().map(|w| format!("{name}{w}")).collect();
+        let list: Vec<String> = terms.iter().map(|t| format!("\"{t}\x1f\"")).collect();
+        let query = format!(
+            "{}NEAR({}, {})",
+            column.map_or(String::new(), |c| format!("{c} : ")),
+            list.join(" "),
+            self.span - 1
+        );
+        let mut out: Set = c
+            .prepare_cached("SELECT id_set(rowid) FROM fts WHERE fts MATCH ?")?
+            .query_row([query], |r| r.get(0))?;
+        if self.ordered {
+            fields::keep_ordered(c, &mut out, column, &terms, self.span)?;
+        }
+        Ok(out)
+    }
+}
+
 impl Text {
     /// The FTS5 expression. Words hold only letters, digits and `_`, so
     /// nothing in them needs quoting.
     fn fts(&self) -> String {
-        let (column, name) = match &self.field {
-            Field::Any => (String::new(), String::new()),
-            Field::Column(c) => (format!("{c} : "), String::new()),
-            Field::Header(h) => ("c_header : ".to_owned(), format!("{h}:")),
-        };
+        let (column, name) = self.field.fts();
+        let column = column.map_or(String::new(), |c| format!("{c} : "));
         let tokens: String = self
             .words
             .iter()
@@ -772,6 +1012,15 @@ mod tests {
             Node::Path { dir, below } => format!("p:{dir}{}", if *below { "/**" } else { "" }),
             Node::Folder(f) => format!("f:{f}"),
             Node::Property(k, v) => format!("{k}={v}"),
+            Node::Stored(k, Test::Regex(p)) => format!("{k:?}/{}/", p.text()),
+            Node::Date(a, b) => format!("d:{a}..{b}"),
+            Node::Changed(a, b) => format!("c:{a}..{b}"),
+            Node::Near(n) => {
+                let mark = if n.ordered { ">" } else { "~" };
+                format!("[{}]{mark}{}", n.words.join(" "), n.span)
+            }
+            Node::Sharing(by, n) => format!("{by:?}{{{}}}", show(n)),
+            n @ (Node::Stored(..) | Node::HasWords(_)) => format!("{n:?}"),
             Node::Text(t) => {
                 let field = match &t.field {
                     Field::Any => String::new(),
@@ -789,8 +1038,16 @@ mod tests {
             }
         }
     }
+    fn scope() -> Scope {
+        let saved = [("query.x", "tag:x or a"), ("query.loop", "query:loop")];
+        Scope {
+            headers: vec!["List".into()],
+            saved: saved.map(|(k, v)| (k.into(), v.into())).into(),
+            ..Scope::default()
+        }
+    }
     fn p(q: &str) -> String {
-        match parse(q, &["List".into()]) {
+        match parse(q, &scope()) {
             Ok(q) => show(&q.node),
             Err(_) => "ERR".into(),
         }
@@ -904,43 +1161,90 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_is_an_error() {
-        for q in [
-            "date:today",
-            "lastmod:1..2",
-            "1..2",
-            "..5",
-            "tag:/re/",
-            "from:/re/",
-            "subject:\"/a b/\"",
-            "path:/x/",
-            "folder:/x/",
-            "mid:/x/",
-            "thread:{a}",
-            "thread:\"{a b}\"",
-            "query:x",
-            "sexp:x",
-            "a NEAR b",
-            "a ADJ/3 b",
-            "subject:(a b)",
-            "subject:\"(a or b)\"",
+    fn values_and_nested_queries() {
+        for (q, want) in [
+            ("tag:/^a(b|c)/", "ERR"),
+            ("tag:\"/^a(b|c)/\"", "Tag/^a(b|c)/"),
+            ("is:/x/ from:/J D/", "ERR"),
+            ("tag:/x/ or subject:\"/a b/\"", "(Tag/x/ | Subject/a b/)"),
+            (
+                "mid:/m/ and path:/p/ and folder:/f/",
+                "(Id/m/ & Path/p/ & Folder/f/)",
+            ),
+            ("id:/m/ or x", "(i:/m/ | x~)"),
+            ("property:/x/", "NONE"),
+            ("tag:/a", "ERR"),
+            ("tag:/", "ERR"),
+            ("tag:\"/(/\"", "ERR"),
+            ("date:@5..@7", "d:5..7"),
+            ("date:nonsense", "ERR"),
+            ("date:", "ERR"),
+            ("5..7 or 8..", "(d:5..7 | d:8..9223372036854775807)"),
+            ("99999999999999999999..", "ERR"),
+            ("lastmod:1..3", "c:1..3"),
+            ("lastmod:-1.. x", "(c:-1..9223372036854775807 & x~)"),
+            ("lastmod:4", "c:4..4"),
+            ("lastmod:a..b", "ERR"),
+            ("query:x and b", "((t:x | a~) & b~)"),
+            ("query:none", "ERR"),
+            ("query:loop", "ERR"),
+            ("thread:{a}", "Key(Thread){a~}"),
+            ("thread:\"{a or tag:b}\"", "Key(Thread){(a~ | t:b)}"),
+            ("thread:{a", "ERR"),
+            ("a NEAR b", "[a b]~10"),
+            ("a near/2 b c", "([a b]~2 & c~)"),
+            ("a ADJ/3 b ADJ c", "[a b c]>11"),
+            ("a NEAR b ADJ c", "ERR"),
+            ("a NEAR tag:b", "ERR"),
+            ("near b", "(near~ & b~)"),
+            ("the Near", "(the~ & near)"),
+            ("subject:(a b)", "ERR"),
+            ("subject:\"(a b)\"", "(subject:a~ & subject:b~)"),
+            ("subject:\"(a or b)\"", "(subject:a~ | subject:b~)"),
+            ("List:\"(a near b)\"", "[a b]~10"),
         ] {
-            assert_eq!(p(q), "ERR", "{q}");
+            assert_eq!(p(q), want, "{q}");
+        }
+    }
+
+    #[test]
+    fn which_tags_are_mentioned() {
+        for (q, want) in [
+            ("not tag:del", true),
+            ("tag:/e/ or x", true),
+            ("tag:/z/", false),
+            ("thread:{tag:del}", false),
+            ("del", false),
+        ] {
+            assert_eq!(
+                parse(q, &scope()).unwrap().node.mentions("del"),
+                want,
+                "{q}"
+            );
         }
     }
 
     #[test]
     fn warnings_and_limits() {
-        assert_eq!(parse("foo:bar", &[]).unwrap().warnings.len(), 1);
-        assert_eq!(parse("http://x.com Re: y", &[]).unwrap().warnings.len(), 0);
-        assert!(parse(&"(".repeat(100_000), &[]).is_err());
-        assert!(parse(&"not ".repeat(100_000), &[]).is_err());
-        assert!(parse(&"- ".repeat(1000), &[]).is_ok());
+        assert_eq!(
+            parse("foo:bar", &Scope::default()).unwrap().warnings.len(),
+            1
+        );
+        assert_eq!(
+            parse("http://x.com Re: y", &Scope::default())
+                .unwrap()
+                .warnings
+                .len(),
+            0
+        );
+        assert!(parse(&"(".repeat(100_000), &Scope::default()).is_err());
+        assert!(parse(&"not ".repeat(100_000), &Scope::default()).is_err());
+        assert!(parse(&"- ".repeat(1000), &Scope::default()).is_ok());
     }
 
     #[test]
     fn a_lone_id_is_literal() {
-        let ids = |q: &str| match parse(q, &[]).unwrap().node {
+        let ids = |q: &str| match parse(q, &Scope::default()).unwrap().node {
             Node::Ids(v) => v,
             n => panic!("{q}: {n:?}"),
         };
@@ -967,7 +1271,7 @@ mod tests {
         assert_eq!(ids("id:\"a\"\"b)c@x\""), ["a\"b)c@x"]);
         assert_eq!(ids("(id:a@x)"), ["a@x"]);
         assert_eq!(
-            parse("(id:a@x or tag:b)", &[]).unwrap().node,
+            parse("(id:a@x or tag:b)", &Scope::default()).unwrap().node,
             Node::Or(vec![Node::Ids(vec!["a@x".into()]), Node::Tag("b".into())])
         );
     }
@@ -992,7 +1296,11 @@ mod tests {
             } else {
                 Node::Ids(vec![id.into()])
             };
-            assert_eq!(parse(&id_term(id), &[]).unwrap().node, want, "{id}");
+            assert_eq!(
+                parse(&id_term(id), &Scope::default()).unwrap().node,
+                want,
+                "{id}"
+            );
         }
         assert_eq!(id_term("q\"u)ote@x"), "id:\"q\"\"u)ote@x\"");
     }
@@ -1006,9 +1314,9 @@ mod tests {
             format!("subject:{long}"),
             format!("foo-{long}*"),
         ] {
-            let q = parse(&q, &[]).unwrap();
+            let q = parse(&q, &Scope::default()).unwrap();
             assert_eq!((q.node, q.warnings.len()), (Node::Nothing, 1));
         }
-        assert!(parse(&format!("tag:a not {long}"), &[]).is_err());
+        assert!(parse(&format!("tag:a not {long}"), &Scope::default()).is_err());
     }
 }

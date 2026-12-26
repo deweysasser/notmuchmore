@@ -5,8 +5,9 @@ use notmuchmore::dump::{self, Include, RestoreOptions};
 use notmuchmore::emit::{Format, ListWriter};
 use notmuchmore::error::{Error, Result};
 use notmuchmore::new::{self, NewOptions, Report};
-use notmuchmore::query::{self, Node};
+use notmuchmore::query::{self, Node, Scope};
 use notmuchmore::search::{Exclude, Search, Window, thread_name};
+use notmuchmore::sexp;
 use notmuchmore::store::{self, FilePath, Store};
 use notmuchmore::tagop::{self, Change, TagOp};
 use std::ffi::{OsStr, OsString};
@@ -137,6 +138,8 @@ struct Context {
     config: Config,
     config_path: Option<PathBuf>,
     uuid: Option<String>,
+    /// `--query=sexp`
+    sexp: bool,
 }
 
 impl Context {
@@ -162,13 +165,23 @@ impl Context {
     }
 
     fn parse(&self, text: &str) -> Result<Node> {
-        let headers: Vec<String> = self
-            .config
-            .all()
-            .keys()
-            .filter_map(|k| Some(k.strip_prefix("index.header.")?.to_owned()))
-            .collect();
-        let parsed = query::parse(text, &headers)?;
+        let all = self.config.all();
+        let scope = Scope {
+            headers: all
+                .keys()
+                .filter_map(|k| Some(k.strip_prefix("index.header.")?.to_owned()))
+                .collect(),
+            saved: all
+                .keys()
+                .filter(|k| k.starts_with("query.") || k.starts_with("squery."))
+                .filter_map(|k| Some((k.clone(), self.config.get(k)?)))
+                .collect(),
+            now: chrono::Local::now(),
+        };
+        let parsed = match self.sexp {
+            true => sexp::parse(text, &scope)?,
+            false => query::parse(text, &scope)?,
+        };
         for w in &parsed.warnings {
             eprintln!("{w}");
         }
@@ -224,6 +237,7 @@ pub fn run(args: &[OsString]) -> Result<u8> {
         config: Config::load(option, Env::current())?,
         config_path: option.filter(|p| !p.is_empty()).map(PathBuf::from),
         uuid: global.text("uuid"),
+        sexp: false,
     };
     run(&mut ctx, args)
 }
@@ -290,8 +304,9 @@ fn open_input(o: &Options) -> Result<Box<dyn Read>> {
     }
 }
 
-fn infix_only(o: &Options) -> Result<()> {
-    o.choice("query", &[("infix", ())], ())
+/// Which query language `--query` asks for (CLI-9).
+fn is_sexp(o: &Options) -> Result<bool> {
+    o.choice("query", &[("infix", false), ("sexp", true)], false)
 }
 
 const EXCLUDE: &[(&str, Exclude)] = &[
@@ -463,7 +478,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         "query",
     ];
     let o = Options::parse(args, &takes, &[])?;
-    infix_only(&o)?;
+    ctx.sexp = is_sexp(&o)?;
     if o.rest.iter().all(|w| w.as_bytes().trim_ascii().is_empty()) {
         return Err(Error::msg(
             "Error: notmuchmore search requires at least one search term.",
@@ -565,7 +580,7 @@ fn cmd_count(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         &["output", "exclude", "input", "query"],
         &["batch", "lastmod"],
     )?;
-    infix_only(&o)?;
+    ctx.sexp = is_sexp(&o)?;
     let what = o.choice(
         "output",
         &["messages", "threads", "files"].map(|n| (n, n)),
@@ -644,7 +659,7 @@ fn cmd_tag(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         n
     };
     let o = Options::parse(&args[..n], &["input", "query"], &["batch", "remove-all"])?;
-    infix_only(&o)?;
+    ctx.sexp = is_sexp(&o)?;
     let clear = o.flag("remove-all", false);
     let mut words = args[n..].iter().peekable();
     let mut ops = Vec::new();
@@ -716,7 +731,7 @@ const DUMP_FORMATS: [(&str, Option<dump::Format>); 3] = [
 
 fn cmd_dump(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     let o = Options::parse(args, &["format", "include", "output", "query"], &["gzip"])?;
-    infix_only(&o)?;
+    ctx.sexp = is_sexp(&o)?;
     let format = o
         .choice("format", &DUMP_FORMATS[..2], DUMP_FORMATS[0].1)?
         .unwrap_or(dump::Format::BatchTag);

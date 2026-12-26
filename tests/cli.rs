@@ -68,7 +68,7 @@ fn batch_reports_bad_lines_and_applies_the_rest() {
     let (code, err) = feed(
         &h,
         &["tag", "--batch"],
-        "+one -- id:0@x\n+bad\n+two -- tag:one\n+three -- date:today\n+last -- id:2@x",
+        "+one -- id:0@x\n+bad\n+two -- tag:one\n+three -- date:nonsense\n+last -- id:2@x",
     );
     assert_eq!(code, Some(1), "{err}");
     assert_eq!(err.lines().count(), 2, "{err}");
@@ -290,5 +290,52 @@ fn ids_that_raw_text_would_misread_are_quoted() {
             let found = h.run(&["search", "--output=messages", &format!("tag:{tag}{i}")]);
             assert_eq!(found, format!("{term}\n"));
         }
+    }
+}
+
+/// Two users of one group can share an index: whoever creates its files, the
+/// group can write them if it can write the directory.
+#[test]
+fn a_shared_index_directory_gives_the_group_its_files() {
+    use std::os::unix::fs::PermissionsExt;
+    for (dir_mode, want) in [(0o2770, 0o660), (0o755, 0o600), (0o700, 0o600)] {
+        let h = Home::new(1);
+        let dir = h.path().join("mail/.notmuch");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+        h.run(&["new"]);
+        h.run(&["tag", "+a", "*"]);
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let f = f.unwrap();
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, want, "{:?} in {dir_mode:o}", f.file_name());
+        }
+    }
+}
+
+/// notmuch says nothing and exits 0 when it cannot save a tag change.
+#[test]
+fn a_tag_change_that_cannot_be_saved_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new(2);
+    h.run(&["new"]);
+    let dir = h.path().join("mail/.notmuch");
+    let modes = |dir_mode, file_mode| {
+        for f in std::fs::read_dir(&dir).unwrap() {
+            let p = f.unwrap().path();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(file_mode)).unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    };
+    for (dir_mode, file_mode) in [(0o500, 0o600), (0o500, 0o400), (0o700, 0o400)] {
+        modes(dir_mode, file_mode);
+        let out = h.command(&["tag", "+x", "*"]).output().unwrap();
+        modes(0o700, 0o600);
+        // Either it was saved, or it says that it was not.
+        let saved = h.count("tag:x") == 2;
+        assert_eq!(out.status.success(), saved, "{dir_mode:o} {file_mode:o}");
+        assert_eq!(out.stderr.is_empty(), saved);
+        h.run(&["tag", "-x", "*"]);
+        h.check();
     }
 }
