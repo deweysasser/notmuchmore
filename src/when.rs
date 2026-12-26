@@ -276,6 +276,12 @@ impl Expr {
     /// Reads what starts with a digit, and returns the rest.
     fn digits<'a>(&mut self, text: &'a str, number: &mut Option<(i64, usize)>) -> Option<&'a str> {
         let (a, after) = lead(text, |c| c.is_ascii_digit());
+        if a.len() == 8 {
+            // 20261231
+            let part = |r: std::ops::Range<usize>| a[r].parse::<u32>().ok();
+            self.date(a[..4].parse().ok(), part(4..6)?, part(6..8))?;
+            return Some(after);
+        }
         let mark = after.chars().next();
         let is_digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
         if let Some(sep @ (':' | '-' | '/' | '.')) = mark
@@ -608,6 +614,12 @@ mod tests {
         assert_eq!(r("@5..@7"), (5, 7));
         assert_eq!(r("@5.."), (5, i64::MAX));
         assert_eq!(r("..@7"), (1, 7));
+    }
+
+    #[test]
+    fn dates_without_separators() {
+        assert_eq!(at("20251231"), at("2025-12-31"));
+        assert_eq!(at("20251331"), None);
     }
 
     #[test]

@@ -239,7 +239,29 @@ fn mailboxes<'m>(run: impl Iterator<Item = mail_parser::Mailbox<'m>>) -> Vec<Mai
         }
         out.push(Mailbox { name, address });
     }
+    // Local mail comes from `root`, not from someone without an address.
+    for m in &mut out {
+        if m.address.is_empty() && !m.name.contains(char::is_whitespace) {
+            std::mem::swap(&mut m.name, &mut m.address);
+        }
+    }
     out
+}
+
+/// The text of a text part, with a guess if it does not say how it is encoded.
+pub fn part_text<'p>(part: &'p mail_parser::MessagePart) -> Option<Cow<'p, str>> {
+    let known = || {
+        let ct = part.content_type()?;
+        encoding_rs::Encoding::for_label(ct.attribute("charset")?.as_bytes())
+    };
+    let text = part.text()?;
+    if !text.contains('\u{fffd}') || known().is_some() {
+        return Some(text);
+    }
+    let bytes = part.decoded();
+    Some(Cow::Owned(
+        String::from_utf8_lossy(&as_utf8(&bytes)).into_owned(),
+    ))
 }
 
 /// The addresses in a header value.
@@ -346,12 +368,12 @@ impl Walker<'_> {
         match part.kind() {
             PartKind::Message(inner) => stack.push(inner),
             PartKind::Html => {
-                if let Some(html) = part.text() {
+                if let Some(html) = part_text(&part) {
                     self.add(BODY, &text::html_to_text(&html));
                 }
             }
             PartKind::Text => {
-                if let Some(t) = part.text() {
+                if let Some(t) = part_text(&part) {
                     self.add(BODY, &t);
                 }
             }

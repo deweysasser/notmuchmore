@@ -307,3 +307,24 @@ fn a_copy_that_moves_keeps_its_text() {
     h.run(&["new"]);
     assert_eq!(h.count("first and second and third"), 1);
 }
+
+/// Ways to write a command that notmuch accepts.
+#[test]
+fn separators_and_spaced_options() {
+    let h = Home::new(4);
+    h.run(&["new"]);
+    h.run(&["tag", "--", "+a", "id:1@x"]);
+    h.run(&["tag", "--query", "sexp", "+b", "(id 1@x)"]);
+    h.run(&["tag", "+c", "--", "id:1@x", "--", "id:2@x"]);
+    h.run(&["tag", "--", "-c", "--", "id:2@x"]);
+    assert_eq!(h.count("tag:a and tag:b and tag:c"), 1);
+    assert_eq!(h.count("tag:c"), 1);
+    assert_eq!(h.run(&["count", "--", "id:1@x", "--", "id:2@x"]), "2\n");
+    assert!(h.run(&["show", "--decrypt", "id:1@x"]).contains("word1"));
+    assert!(
+        !h.command(&["new", "--decrypt=foo"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

@@ -66,6 +66,16 @@ impl<'a> Fields<'a> {
         self.all(name).next()
     }
 
+    /// The first field with this name, and the name as the mail writes it.
+    pub fn named(&self, name: &str) -> Option<(String, &'a [u8])> {
+        let (written, _) = self
+            .fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name.as_bytes()))?;
+        let written = String::from_utf8_lossy(written).into_owned();
+        Some((written, self.first(name)?))
+    }
+
     /// Every field with this name, in order.
     pub fn all<'n>(&self, name: &'n str) -> impl Iterator<Item = &'a [u8]> + use<'a, 'n, '_> {
         self.fields

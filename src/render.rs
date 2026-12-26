@@ -91,8 +91,8 @@ fn headers(fields: &Fields, extra: &[String]) -> Vec<(String, String)> {
     out.push(("Date".to_owned(), rfc_date(&date_of(fields))));
     for name in extra {
         let known = out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-        if let (false, Some(v)) = (known, fields.first(name)) {
-            out.push((name.clone(), message::decode_text(v)));
+        if let (false, Some((name, v))) = (known, fields.named(name)) {
+            out.push((name, message::decode_text(v)));
         }
     }
     out
@@ -144,7 +144,7 @@ fn is_broken_container(part: &MessagePart) -> bool {
 fn shown_text(part: &MessagePart, body: Body) -> Option<String> {
     let text = match part.kind() {
         PartKind::Html if !body.html => return None,
-        PartKind::Text | PartKind::Html => part.text()?,
+        PartKind::Text | PartKind::Html => message::part_text(part)?,
         _ if is_broken_container(part) => {
             String::from_utf8_lossy(&part.decoded()).into_owned().into()
         }
@@ -299,7 +299,7 @@ impl Mail {
                 .is_some_and(|d| d.is_attachment());
             out.push(match part.kind() {
                 PartKind::Text if !attachment => {
-                    Leaf::Text(unix_lines(part.text().unwrap_or_default()))
+                    Leaf::Text(unix_lines(message::part_text(&part).unwrap_or_default()))
                 }
                 _ if attachment => Leaf::Attachment(
                     part.attachment_name().map(one_line).unwrap_or_default(),

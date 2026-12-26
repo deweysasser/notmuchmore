@@ -1108,9 +1108,10 @@ reads one message from stdin. **[D]**
 - **RPL-2** `all` adds the original To and Cc, minus the user's own addresses and
   duplicates. Original To addresses go in To, Cc in Cc. **[D/O]**
 - **RPL-3** `sender`, replying to one's own message: use the first of To, Cc, Bcc
-  that has someone else in it. **[D]**
+  that has someone else in it, and keep them in that header. **[D/O]**
 - **RPL-4** From: the user's address found in the message. Look in To/Cc, then
-  delivery headers such as `Delivered-To` (possibly several), then `Received`.
+  delivery headers such as `Delivered-To` (possibly several), then `Received`:
+  first a whole address, then a `by` host in the domain of one of ours. **[O]**
   Fall back to the primary address. **[D/O for these sources; exact order R]**
 - **RPL-5** Prefix `Re: ` unless the subject already starts with it, ignoring
   case. **[D/O]**

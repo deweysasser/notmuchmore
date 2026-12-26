@@ -15,7 +15,11 @@ pub struct Env(pub HashMap<OsString, OsString>);
 
 impl Env {
     pub fn current() -> Self {
-        Env(std::env::vars_os().collect())
+        let mut vars: HashMap<OsString, OsString> = std::env::vars_os().collect();
+        if let Some(name) = full_name().filter(|_| !vars.contains_key(OsStr::new("NAME"))) {
+            vars.insert("NAME".into(), name.into());
+        }
+        Env(vars)
     }
     fn get(&self, name: &str) -> Option<&OsStr> {
         self.0
@@ -30,6 +34,18 @@ impl Env {
         self.path("HOME")
             .ok_or_else(|| Error::msg("Error: $HOME is not set."))
     }
+}
+
+/// The user's name in the list of accounts.
+fn full_name() -> Option<String> {
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let accounts = std::fs::read("/etc/passwd").ok()?;
+    let accounts = String::from_utf8_lossy(&accounts);
+    let mut lines = accounts.lines().map(|l| l.split(':').collect::<Vec<_>>());
+    let account = lines.find(|f| f.get(2) == Some(&uid.as_str()))?;
+    // Office and telephone may follow.
+    let name = account.get(4)?.split(',').next()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// A key file, kept as lines so that edits preserve everything else (CFG-2).

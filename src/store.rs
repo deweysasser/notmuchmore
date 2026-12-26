@@ -287,8 +287,10 @@ impl Store {
             lock: &self.lock,
             tags: HashMap::new(),
             dirs: HashMap::new(),
+            relinked: BTreeSet::new(),
         };
         let out = f(&mut tx)?;
+        tx.split_threads()?;
         let set = "UPDATE meta SET value = ?2 WHERE key = ?1 AND value <> ?2";
         tx.tx.execute(set, params!["revision", tx.revision])?;
         tx.tx.execute(set, params!["thread", tx.thread])?;
@@ -432,6 +434,9 @@ pub struct Tx<'a> {
     thread: i64,
     tags: HashMap<Tag, i64>,
     dirs: HashMap<Vec<u8>, i64>,
+    /// Messages whose thread may have come apart. Checked before the commit,
+    /// once for each thread.
+    relinked: BTreeSet<MessageId>,
 }
 
 impl std::ops::Deref for Tx<'_> {
@@ -828,16 +833,26 @@ impl Tx<'_> {
             self.link(Some(msg), doc, n > 0)?;
         }
         self.remove_ghosts(old.into_iter())?;
-        self.split_thread(msg)
+        self.relinked.insert(msg);
+        Ok(())
     }
 
-    /// Gives each unconnected part of a message's thread its own number. The
-    /// largest keeps the old one.
-    fn split_thread(&mut self, msg: MessageId) -> Result<()> {
-        let thread: i64 =
-            self.query_row("SELECT thread FROM message WHERE id = ?", [msg], |r| {
-                r.get(0)
-            })?;
+    fn split_threads(&mut self) -> Result<()> {
+        let mut threads = BTreeSet::new();
+        for msg in std::mem::take(&mut self.relinked) {
+            // It may have been removed since.
+            let thread: Option<i64> = self
+                .prepare_cached("SELECT thread FROM message WHERE id = ?")?
+                .query_row([msg], |r| r.get(0))
+                .optional()?;
+            threads.extend(thread);
+        }
+        threads.into_iter().try_for_each(|t| self.split_thread(t))
+    }
+
+    /// Gives each unconnected part of a thread its own number. The largest
+    /// keeps the old one.
+    fn split_thread(&mut self, thread: i64) -> Result<()> {
         let mut near: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
         {
             let mut q = self.prepare_cached("SELECT id FROM message WHERE thread = ?")?;

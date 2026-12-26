@@ -48,6 +48,9 @@ Other names run the program notmuch-<command>, if there is one.
 
 The options are those of notmuch.";
 
+/// Values of `--decrypt` in any command.
+const DECRYPT: [&str; 5] = ["false", "auto", "true", "stash", "nostash"];
+
 /// Options of one command: `takes` lists those with a value.
 struct Options {
     values: Vec<(String, OsString)>,
@@ -75,7 +78,17 @@ impl Options {
             let given = split.map(|n| OsStr::from_bytes(&body[n + 1..]).to_owned());
             let unknown = || Error::msg(format!("Unrecognized option: --{name}"));
             if takes.contains(&name.as_str()) {
-                let value = given.or_else(|| args.next().cloned());
+                // `--decrypt` alone means true, so a query can follow it.
+                let alone = name == "decrypt"
+                    && given.is_none()
+                    && !args
+                        .as_slice()
+                        .first()
+                        .is_some_and(|a| DECRYPT.iter().any(|d| a == d));
+                let value = match alone {
+                    true => Some("true".into()),
+                    false => given.or_else(|| args.next().cloned()),
+                };
                 values.push((
                     name.clone(),
                     value.ok_or_else(|| Error::msg(format!("Option --{name} needs a value.")))?,
@@ -140,12 +153,23 @@ impl Options {
             .map(|c| c.1)
             .ok_or_else(|| Error::msg(format!("Option --{name} must be one of: {}.", known())))
     }
+    /// Whether there is nothing to search for, which would mean everything.
+    fn no_terms(&self) -> bool {
+        let empty = |w: &OsString| w == "--" || w.as_bytes().trim_ascii().is_empty();
+        self.rest.iter().all(empty)
+    }
     /// The remaining words as one query.
     fn query(&self) -> Result<String> {
-        if self.rest.iter().any(|w| w.as_bytes().starts_with(b"--")) {
+        let words: Vec<&OsStr> = self
+            .rest
+            .iter()
+            .map(|w| w.as_os_str())
+            .filter(|w| *w != "--")
+            .collect();
+        if words.iter().any(|w| w.as_bytes().starts_with(b"--")) {
             eprintln!("Warning: options after the first search term are treated as search terms.");
         }
-        let text = self.rest.join(OsStr::new(" "));
+        let text = words.join(OsStr::new(" "));
         text.into_string()
             .map_err(|_| Error::msg("Error: the query is not valid UTF-8."))
     }
@@ -452,6 +476,7 @@ fn cmd_insert(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         &["folder", "decrypt"],
         &["create-folder", "keep", "hooks", "world-readable"],
     )?;
+    check_decrypt(&o)?;
     let mut options = InsertOptions {
         folder: o.get("folder").unwrap_or_default().as_bytes().to_vec(),
         create_folder: o.flag("create-folder", false),
@@ -497,6 +522,7 @@ fn cmd_insert(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
 
 fn cmd_reindex(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     let o = ctx.options(args, &["decrypt", "query"], &[])?;
+    check_decrypt(&o)?;
     ctx.sexp = is_sexp(&o)?;
     need_terms(&o, "reindex")?;
     let mut store = ctx.open()?;
@@ -548,6 +574,7 @@ fn cmd_new(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
             "allow-empty",
         ],
     )?;
+    check_decrypt(&o)?;
     if !o.rest.is_empty() {
         return Err(Error::msg("Error: 'new' takes no arguments."));
     }
@@ -795,6 +822,12 @@ fn format_version(o: &Options) -> Result<std::result::Result<i64, u8>> {
 
 /// Encrypted mail is outside what this program does. Say so rather than
 /// showing the message as if it had been checked.
+/// Checks the value of `--decrypt` for commands that index.
+fn check_decrypt(o: &Options) -> Result<()> {
+    let modes = [("false", ()), ("auto", ()), ("nostash", ()), ("true", ())];
+    o.choice("decrypt", &modes, ())
+}
+
 fn warn_about_crypto(o: &Options) -> Result<()> {
     let modes = [
         ("false", false),
@@ -902,7 +935,7 @@ fn cmd_show(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
 }
 
 fn need_terms(o: &Options, command: &str) -> Result<()> {
-    if o.rest.iter().all(|w| w.as_bytes().trim_ascii().is_empty()) {
+    if o.no_terms() {
         return Err(Error::msg(format!(
             "Error: notmuchmore {command} requires at least one search term."
         )));
@@ -1116,20 +1149,23 @@ fn changes(
 
 fn cmd_tag(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     // Options stop at the first tag, which can start with `-`.
-    let n = args
-        .iter()
-        .position(|a| !a.as_bytes().starts_with(b"--") || a == "--")
-        .unwrap_or(args.len());
-    let input_value = |i: usize| args[i] == "--input" && i + 1 == n;
-    let n = if n > 0 && n < args.len() && input_value(n - 1) {
-        n + 1
-    } else {
-        n
-    };
+    let mut n = 0;
+    while args
+        .get(n)
+        .is_some_and(|a| a.as_bytes().starts_with(b"--") && a != "--")
+    {
+        let takes_next = ["--input", "--query", "--uuid"]
+            .iter()
+            .any(|o| args[n] == *o);
+        n = args.len().min(n + 1 + usize::from(takes_next));
+    }
     let o = ctx.options(&args[..n], &["input", "query"], &["batch", "remove-all"])?;
     ctx.sexp = is_sexp(&o)?;
     let clear = o.flag("remove-all", false);
-    let mut words = args[n..].iter().peekable();
+    // One `--` may end the options, and another one the tags.
+    let after = &args[n..];
+    let after = after.strip_prefix(&["--".into()]).unwrap_or(after);
+    let mut words = after.iter().peekable();
     let mut ops = Vec::new();
     while let Some(word) = words.next_if(|w| matches!(w.as_bytes().first(), Some(b'+' | b'-'))) {
         if word == "--" {
@@ -1155,11 +1191,7 @@ fn cmd_tag(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
             "Error: 'notmuchmore tag' requires at least one tag to add or remove.",
         ));
     }
-    if query
-        .rest
-        .iter()
-        .all(|w| w.as_bytes().trim_ascii().is_empty())
-    {
+    if query.no_terms() {
         return Err(Error::msg(
             "Error: notmuchmore tag requires at least one search term.",
         ));

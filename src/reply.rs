@@ -57,6 +57,27 @@ impl User {
                 return a.clone();
             }
         }
+        // `by mx.example.org` is a host of ours if we have an address there.
+        for line in fields.all("Received") {
+            let line = String::from_utf8_lossy(line).to_ascii_lowercase();
+            let mut words = line.split_whitespace();
+            let Some(host) = words.find(|w| *w == "by").and_then(|_| words.next()) else {
+                continue;
+            };
+            let host = host.trim_end_matches(['.', ';']);
+            let serves = |a: &&String| {
+                let domain = a
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let before = host.strip_suffix(domain.as_str());
+                !domain.is_empty() && before.is_some_and(|b| b.is_empty() || b.ends_with('.'))
+            };
+            if let Some(a) = self.addresses.iter().find(serves) {
+                return a.clone();
+            }
+        }
         self.addresses.first().cloned().unwrap_or_default()
     }
 }
@@ -114,8 +135,15 @@ fn recipients(fields: &Fields, user: &User, all: bool) -> [Vec<Mailbox>; 3] {
     if all {
         return [sender.into_iter().chain(to).collect(), cc, bcc];
     }
-    let first = [sender, to, cc, bcc].into_iter().find(|l| !l.is_empty());
-    [first.unwrap_or_default(), Vec::new(), Vec::new()]
+    // To our own mail: whoever got it, in the same place, or a Bcc would show.
+    let none = Vec::new;
+    if !sender.is_empty() || !to.is_empty() {
+        [if sender.is_empty() { to } else { sender }, none(), none()]
+    } else if !cc.is_empty() {
+        [none(), cc, none()]
+    } else {
+        [none(), none(), bcc]
+    }
 }
 
 fn headers(mail: &Mail, mid: &str, user: &User, all: bool) -> Headers {
@@ -384,6 +412,7 @@ mod tests {
             "In-Reply-To: <id@x>\nReferences: <id@x>\nTo: A <a@x>, b@x\nCc: c@x\nBcc: d@x\n\n"
         );
         assert!(made(mail, false).ends_with("\nTo: A <a@x>\n\n"));
+        assert!(made("From: root\nTo: bob, c@x\n\n", true).contains("\nTo: root, bob, c@x\n"));
         assert!(!made("From: <a@x, evil@bad>\nTo: b@x\n\n", true).contains("evil"));
     }
 
@@ -392,7 +421,7 @@ mod tests {
         let to = |mail: &str| made(mail, false).lines().nth(2).unwrap().to_owned();
         assert_eq!(to("From: a@x\nTo: l@x\nReply-To: L <L@x>\n\n"), "To: a@x");
         assert_eq!(to("From: a@x\nTo: l@x\nReply-To: r@x\n\n"), "To: r@x");
-        assert_eq!(to("From: me@x\nTo: alias@x\nCc: c@x\n\n"), "To: c@x");
+        assert_eq!(to("From: me@x\nTo: alias@x\nCc: c@x\n\n"), "Cc: c@x");
     }
 
     #[test]
@@ -404,6 +433,17 @@ mod tests {
             from("From: a@x\nReceived: from b by c for <Alias@x>; now\n\n"),
             "alias@x"
         );
+        let mut two = user();
+        two.addresses.push("me@y.org".into());
+        for (host, want) in [
+            ("mx.y.org", "me@y.org"),
+            ("y.org", "me@y.org"),
+            ("noty.org", "me@x"),
+        ] {
+            let mail = format!("From: a@z\nReceived: from o\n by {host} (P) id 5; Tue\n\n");
+            let fields = Fields::read(mail.as_bytes()).unwrap();
+            assert_eq!(two.address_in(&fields), want, "{host}");
+        }
         // Part of a longer address is a different address.
         assert_eq!(
             from("From: a@x\nReceived: from b for <not-alias@x.org>;\n\n"),
