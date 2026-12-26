@@ -896,14 +896,29 @@ mod tests {
     #[test]
     fn many_copies_of_one_message() {
         let mut m = Mail::new();
-        for i in 0..1500 {
+        m.new_mail();
+        // Whatever writes a message's text sets its date as well.
+        m.store()
+            .write(|tx| {
+                Ok(tx.execute_batch(
+                    "CREATE TABLE written(msg);
+                     CREATE TRIGGER written AFTER UPDATE OF ts ON message
+                     BEGIN INSERT INTO written VALUES(new.id); END;",
+                )?)
+            })
+            .unwrap();
+        for i in 0..100 {
             m.put(&format!("in/cur/{i}"), "same", &format!("copy{i}"));
         }
-        let start = Instant::now();
         m.new_mail();
-        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        let written: i64 = m
+            .store()
+            .read(|c| Ok(c.query_row("SELECT count(*) FROM written", [], |r| r.get(0))?))
+            .unwrap();
+        // For the first copy, and once for all the others.
+        assert_eq!(written, 2);
         assert_eq!(
-            (m.hits("copy0"), m.hits("copy1499"), m.dump().len()),
+            (m.hits("copy0"), m.hits("copy99"), m.dump().len()),
             (1, 1, 1)
         );
     }
