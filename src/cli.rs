@@ -176,7 +176,7 @@ impl Context {
                 .filter(|k| k.starts_with("query.") || k.starts_with("squery."))
                 .filter_map(|k| Some((k.clone(), self.config.get(k)?)))
                 .collect(),
-            now: chrono::Local::now(),
+            ..Scope::default()
         };
         let parsed = match self.sexp {
             true => sexp::parse(text, &scope)?,

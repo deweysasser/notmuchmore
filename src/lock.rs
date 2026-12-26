@@ -7,7 +7,7 @@
 use crate::error::{IoContext, Result};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,7 +30,11 @@ pub fn open_shared(dir: &Path, name: &str) -> Result<File> {
     options.write(true).mode(0o600);
     match options.clone().create_new(true).open(&path) {
         Ok(f) => {
-            if dir.metadata().at(dir)?.permissions().mode() & 0o020 != 0 {
+            let of_dir = dir.metadata().at(dir)?;
+            // Without the setgid bit the file may belong to another group,
+            // which has no business reading this mail.
+            let same = f.metadata().at(&path)?.gid() == of_dir.gid();
+            if same && of_dir.permissions().mode() & 0o020 != 0 {
                 f.set_permissions(Permissions::from_mode(0o660)).at(&path)?;
             }
             Ok(f)

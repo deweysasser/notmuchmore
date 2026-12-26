@@ -10,12 +10,14 @@ use crate::text::{self, Word};
 use crate::when;
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension, ToSql};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 /// Nesting allowed in a query, so that parsing cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
 /// Queries inside queries, such as saved ones.
 const MAX_LEVEL: usize = 20;
+const MAX_EXPANDED: usize = 1_000_000;
 /// How far apart words can be for `NEAR` and `ADJ`.
 const NEAR: i64 = 10;
 
@@ -66,6 +68,20 @@ pub struct Scope {
     /// Settings `query.*` and `squery.*`, by full name.
     pub saved: BTreeMap<String, String>,
     pub now: DateTime<Local>,
+    /// How much has been read while expanding one query.
+    pub spent: Cell<usize>,
+}
+
+impl Scope {
+    /// Counts work done for saved queries. They can use each other, so a few
+    /// short ones could otherwise grow without limit.
+    pub(crate) fn spend(&self, n: usize) -> Result<()> {
+        self.spent.set(self.spent.get().saturating_add(n));
+        if self.spent.get() > MAX_EXPANDED {
+            return Err(Error::msg("Error: the query is too large."));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Scope {
@@ -74,6 +90,7 @@ impl Default for Scope {
             headers: Vec::new(),
             saved: BTreeMap::new(),
             now: Local::now(),
+            spent: Cell::new(0),
         }
     }
 }
@@ -428,6 +445,13 @@ impl Lexer<'_> {
 
     /// A query inside this one.
     fn nested(&mut self, text: &str, field: Field) -> Result<Node> {
+        // An unset variable in a script can leave this empty. As a query of its
+        // own that means every message, which `tag` would then change.
+        match text.trim() {
+            "" => return Err(Error::msg("Error: the query inside the brackets is empty.")),
+            "*" => return Ok(Node::HasWords(field)),
+            _ => {}
+        }
         let q = parse_at(text, self.scope, field, self.level + 1)?;
         self.warnings.extend(q.warnings);
         Ok(q.node)
@@ -689,6 +713,7 @@ fn lone_id(text: &str) -> Option<&str> {
 
 /// Parses a query.
 pub fn parse(text: &str, scope: &Scope) -> Result<Query> {
+    scope.spent.set(0);
     parse_at(text, scope, Field::Any, 0)
 }
 
@@ -697,6 +722,9 @@ pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) ->
         return Err(Error::msg(
             "Error: queries are nested too deeply. Does a saved query use itself?",
         ));
+    }
+    if level > 0 {
+        scope.spend(text.len())?;
     }
     if matches!(text.trim(), "" | "*") {
         return Ok(Query {
@@ -1318,5 +1346,47 @@ mod tests {
             assert_eq!((q.node, q.warnings.len()), (Node::Nothing, 1));
         }
         assert!(parse(&format!("tag:a not {long}"), &Scope::default()).is_err());
+    }
+
+    /// Twenty levels of two uses each would be a million terms.
+    #[test]
+    fn saved_queries_cannot_explode() {
+        let mut scope = Scope::default();
+        for i in 0..19 {
+            let n = i + 1;
+            for (kind, text) in [
+                ("query", format!("query:q{n} or query:q{n}")),
+                ("squery", format!("(or (q{n}) (q{n}))")),
+            ] {
+                scope.saved.insert(format!("{kind}.q{i}"), text);
+            }
+        }
+        scope.saved.insert("query.q19".into(), "word".into());
+        scope.saved.insert("squery.q19".into(), "word".into());
+        assert!(parse("query:q0", &scope).is_err());
+        assert!(crate::sexp::parse("(q0)", &scope).is_err());
+        assert!(crate::sexp::parse("(query q0)", &scope).is_err());
+        // Each query has the whole allowance.
+        for _ in 0..50 {
+            assert!(parse("query:q10", &scope).is_ok());
+            assert!(crate::sexp::parse("(q10)", &scope).is_ok());
+        }
+    }
+
+    #[test]
+    fn empty_subqueries_do_not_match_everything() {
+        let mut scope = Scope::default();
+        scope.saved.insert("query.empty".into(), " ".into());
+        for q in [
+            "subject:\"()\"",
+            "from:\"( )\"",
+            "thread:{}",
+            "thread:\"{ }\"",
+            "query:empty",
+        ] {
+            assert!(parse(q, &scope).is_err(), "{q}");
+        }
+        let node = parse("subject:\"(*)\"", &scope).unwrap().node;
+        assert_eq!(node, Node::HasWords(Field::Column("c_subject")));
     }
 }

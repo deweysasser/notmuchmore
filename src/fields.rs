@@ -251,6 +251,24 @@ fn each_place(
     Ok(())
 }
 
+/// Whether one position can be picked from each sorted list so that they
+/// increase, with the last at most `span` after the first.
+fn in_order(lists: &[Vec<i64>], span: i64) -> bool {
+    lists[0].iter().any(|&first| {
+        let mut at = first;
+        lists[1..].iter().all(|l| {
+            // Taking the nearest one leaves most room for the rest.
+            match l.get(l.partition_point(|p| *p <= at)) {
+                Some(&p) => {
+                    at = p;
+                    p - first <= span
+                }
+                None => false,
+            }
+        })
+    })
+}
+
 /// Keeps the messages in which `terms` come in this order, with the last at
 /// most `span` positions after the first.
 pub fn keep_ordered(
@@ -271,26 +289,13 @@ pub fn keep_ordered(
             }
         })?;
     }
-    let fits = |lists: &Vec<Vec<i64>>| {
-        lists[0].iter().any(|&first| {
-            let mut at = first;
-            lists[1..].iter().all(|l| {
-                // Taking the nearest one leaves most room for the rest.
-                match l.iter().filter(|p| **p > at).min() {
-                    Some(&p) => {
-                        at = p;
-                        p - first <= span
-                    }
-                    None => false,
-                }
-            })
-        })
-    };
-    let good: Set = places
-        .iter()
-        .filter(|(_, lists)| fits(lists))
-        .map(|((doc, _), _)| *doc)
-        .collect();
+    let mut good = Set::default();
+    for ((doc, _), mut lists) in places {
+        lists.iter_mut().for_each(|l| l.sort_unstable());
+        if in_order(&lists, span) {
+            good.insert(doc);
+        }
+    }
     set.and(&good);
     Ok(())
 }
@@ -331,4 +336,38 @@ pub fn with_words(c: &Connection, field: &Field) -> Result<Set> {
 pub fn thread_id(name: &str) -> Option<i64> {
     let id = i64::from_str_radix(name, 16).ok()?;
     (thread_name(id) == name).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::tests::assert_linear;
+
+    #[test]
+    fn positions_in_order() {
+        let fits = |a: &[i64], b: &[i64], c: &[i64], span| {
+            in_order(&[a.to_vec(), b.to_vec(), c.to_vec()], span)
+        };
+        assert!(fits(&[1, 10], &[2, 12], &[3, 13], 2));
+        assert!(!fits(&[1, 10], &[2, 12], &[4, 13], 2));
+        assert!(fits(&[1, 10], &[2, 12], &[4, 13], 3));
+        assert!(!fits(&[5], &[5], &[6], 9));
+        assert!(!fits(&[5], &[6], &[], 9));
+    }
+
+    /// Anyone can send a message that repeats a word a million times.
+    #[test]
+    fn repeated_words_take_linear_time() {
+        assert_linear("ADJ", 5_000, |n| {
+            let n = n as i64;
+            assert!(!in_order(
+                &[
+                    (0..n).collect(),
+                    (n + 9..2 * n + 9).map(|p| p * 2).collect()
+                ],
+                5
+            ));
+            assert!(!in_order(&[(n..2 * n).collect(), (0..n).collect()], 5));
+        });
+    }
 }

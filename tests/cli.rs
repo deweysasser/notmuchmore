@@ -313,6 +313,36 @@ fn a_shared_index_directory_gives_the_group_its_files() {
     }
 }
 
+/// Without the setgid bit new files belong to the creator's own group, which
+/// may hold other people than the group of the directory.
+#[test]
+fn only_the_group_of_the_directory_gets_the_index() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    let h = Home::new(1);
+    let dir = h.path().join("mail/.notmuch");
+    std::fs::create_dir(&dir).unwrap();
+    let own = dir.metadata().unwrap().gid();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let groups = status.lines().find_map(|l| l.strip_prefix("Groups:"));
+    let other = groups
+        .unwrap()
+        .split_whitespace()
+        .map(|g| g.parse::<u32>().unwrap())
+        .find(|g| *g != own);
+    let Some(other) = other else {
+        eprintln!("skipped: this user is in one group only");
+        return;
+    };
+    chown(&dir, None, Some(other)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+    h.run(&["new"]);
+    for f in std::fs::read_dir(&dir).unwrap() {
+        let f = f.unwrap();
+        let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{:?}", f.file_name());
+    }
+}
+
 /// notmuch says nothing and exits 0 when it cannot save a tag change.
 #[test]
 fn a_tag_change_that_cannot_be_saved_fails() {

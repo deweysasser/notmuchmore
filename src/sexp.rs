@@ -22,6 +22,7 @@ fn bad(what: impl std::fmt::Display) -> Error {
 
 /// Parses one s-expression query.
 pub fn parse(text: &str, scope: &Scope) -> Result<Query> {
+    scope.spent.set(0);
     let node = if text.trim().is_empty() {
         Node::All
     } else {
@@ -35,12 +36,7 @@ pub fn parse(text: &str, scope: &Scope) -> Result<Query> {
 
 pub(crate) fn parse_at(text: &str, scope: &Scope, level: usize) -> Result<Node> {
     let e = read(text)?;
-    let node = Eval {
-        scope,
-        level,
-        size: std::cell::Cell::new(0),
-    }
-    .query(&e, None)?;
+    let node = Eval { scope, level }.query(&e, None)?;
     if node.negates_nothing(false) {
         return Err(Error::msg(
             "Error: 'not' has nothing to look for, so everything would match.",
@@ -177,15 +173,11 @@ fn field<'a>(name: &'a str, scope: &Scope) -> Option<Of<'a>> {
 struct Eval<'a> {
     scope: &'a Scope,
     level: usize,
-    size: std::cell::Cell<usize>,
 }
 
 impl Eval<'_> {
     fn query(&self, e: &Expr, of: Option<&Of>) -> Result<Node> {
-        self.size.set(self.size.get() + 1);
-        if self.size.get() > MAX_SIZE {
-            return Err(bad("the query is too large"));
-        }
+        self.scope.spend(1)?;
         let items = match e {
             Expr::Atom { text, quoted } => return self.atom(text, *quoted, of),
             Expr::List(items) => items,
@@ -365,6 +357,7 @@ impl Eval<'_> {
                 "saved queries are nested too deeply; does one use itself?",
             ));
         }
+        self.scope.spend(text.len())?;
         let mut body = read(text)?;
         if let Expr::List(items) = &body
             && matches!(items.first(), Some(Expr::Atom { text, .. }) if text == "macro")
@@ -391,11 +384,8 @@ impl Eval<'_> {
         let inner = Eval {
             scope: self.scope,
             level: self.level + 1,
-            size: self.size.clone(),
         };
-        let node = inner.query(&body, None);
-        self.size.set(inner.size.get());
-        node
+        inner.query(&body, None)
     }
 }
 
