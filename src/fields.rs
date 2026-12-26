@@ -206,7 +206,8 @@ pub fn sharing(c: &Connection, by: &By, with: &Set) -> Result<Set> {
             each_place(c, None, |term, doc, col, _| {
                 if column.is_none_or(|c| c == col)
                     && let Some(word) = term.strip_prefix(start.as_str())
-                    && !word.starts_with('Z')
+                    // Neither stems nor the marks between fields.
+                    && word.starts_with(|c| text::is_word_char(c) && c != 'Z')
                     && with.contains(doc)
                 {
                     words.insert(word.to_owned());

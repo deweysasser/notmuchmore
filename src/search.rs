@@ -103,6 +103,14 @@ impl<'a> Search<'a> {
         })
     }
 
+    pub fn is_match(&self, id: MessageId) -> bool {
+        self.hits.contains(id)
+    }
+
+    pub fn is_excluded(&self, id: MessageId) -> bool {
+        self.excluded.contains(id)
+    }
+
     pub fn count_messages(&self) -> usize {
         self.hits.len()
     }
@@ -456,7 +464,7 @@ impl Summary {
         if !with_query {
             entries.retain(|(k, _)| *k != "query");
         }
-        Value::Map(entries)
+        Value::Map(entries.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 }
 

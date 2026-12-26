@@ -7,7 +7,7 @@
 use crate::error::{IoContext, Result};
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,17 +24,15 @@ pub struct Lock {
 /// The index holds the text of private mail, so its files are private too. But
 /// a directory its group can write is meant to be shared, and then the group
 /// must be able to write the files, whatever the umask of who creates them.
+/// That needs the setgid bit too. Without it each file belongs to the group of
+/// whoever creates it, which has no business reading this mail.
 pub fn open_shared(dir: &Path, name: &str) -> Result<File> {
     let path = dir.join(name);
     let mut options = OpenOptions::new();
     options.write(true).mode(0o600);
     match options.clone().create_new(true).open(&path) {
         Ok(f) => {
-            let of_dir = dir.metadata().at(dir)?;
-            // Without the setgid bit the file may belong to another group,
-            // which has no business reading this mail.
-            let same = f.metadata().at(&path)?.gid() == of_dir.gid();
-            if same && of_dir.permissions().mode() & 0o020 != 0 {
+            if dir.metadata().at(dir)?.permissions().mode() & 0o2020 == 0o2020 {
                 f.set_permissions(Permissions::from_mode(0o660)).at(&path)?;
             }
             Ok(f)

@@ -298,7 +298,15 @@ fn ids_that_raw_text_would_misread_are_quoted() {
 #[test]
 fn a_shared_index_directory_gives_the_group_its_files() {
     use std::os::unix::fs::PermissionsExt;
-    for (dir_mode, want) in [(0o2770, 0o660), (0o755, 0o600), (0o700, 0o600)] {
+    for (dir_mode, want) in [
+        (0o2770, 0o660),
+        (0o2750, 0o600),
+        // Another member's files, such as SQLite's -wal, could belong to a
+        // different group.
+        (0o770, 0o600),
+        (0o755, 0o600),
+        (0o700, 0o600),
+    ] {
         let h = Home::new(1);
         let dir = h.path().join("mail/.notmuch");
         std::fs::create_dir(&dir).unwrap();

@@ -1,14 +1,16 @@
 //! Structured output. JSON and s-expressions come from one value (ARC-4).
 
+use std::borrow::Cow;
 use std::io::{self, Write};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
+    Bool(bool),
     Int(i64),
     Str(String),
     List(Vec<Value>),
-    Map(Vec<(&'static str, Value)>),
+    Map(Vec<(Cow<'static, str>, Value)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +25,12 @@ impl From<&str> for Value {
     }
 }
 
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Value::Bool(b)
+    }
+}
+
 fn string(s: &str, format: Format, out: &mut dyn Write) -> io::Result<()> {
     out.write_all(b"\"")?;
     let mut from = 0;
@@ -30,17 +38,20 @@ fn string(s: &str, format: Format, out: &mut dyn Write) -> io::Result<()> {
         let escape = match (b, format) {
             (b'"', _) => "\\\"",
             (b'\\', _) => "\\\\",
-            (b'\n', Format::Json) => "\\n",
+            (b'\n', _) => "\\n",
             (b'\r', Format::Json) => "\\r",
             (b'\t', Format::Json) => "\\t",
             (0x08, Format::Json) => "\\b",
             (0x0c, Format::Json) => "\\f",
-            (0..0x20, Format::Json) => "",
+            (0..0x20 | 0x7f, Format::Sexp) | (0..0x20, Format::Json) => "",
             _ => continue,
         };
         out.write_all(&s.as_bytes()[from..i])?;
         if escape.is_empty() {
-            write!(out, "\\u{b:04x}")?;
+            match format {
+                Format::Json => write!(out, "\\u{b:04x}")?,
+                Format::Sexp => write!(out, "\\{b:03o}")?,
+            }
         } else {
             out.write_all(escape.as_bytes())?;
         }
@@ -54,6 +65,12 @@ pub fn write(v: &Value, format: Format, out: &mut dyn Write) -> io::Result<()> {
     let json = format == Format::Json;
     match v {
         Value::Null => out.write_all(if json { b"null" } else { b"nil" }),
+        Value::Bool(b) => out.write_all(match (b, json) {
+            (true, true) => b"true",
+            (false, true) => b"false",
+            (true, false) => b"t",
+            (false, false) => b"nil",
+        }),
         Value::Int(n) => write!(out, "{n}"),
         Value::Str(s) => string(s, format, out),
         Value::List(items) => {
@@ -128,8 +145,12 @@ mod tests {
     #[test]
     fn both_formats() {
         let v = Value::Map(vec![
-            ("a", Value::List(vec!["q\"\\\n\u{1}é".into(), Value::Null])),
-            ("b", Value::Int(-1)),
+            (
+                "a".into(),
+                Value::List(vec!["q\"\\\n\u{1}é".into(), Value::Null]),
+            ),
+            ("b".into(), Value::Int(-1)),
+            ("c".into(), Value::List(vec![true.into(), false.into()])),
         ]);
         let show = |f| {
             let mut out = Vec::new();
@@ -138,9 +159,12 @@ mod tests {
         };
         assert_eq!(
             show(Format::Json),
-            "{\"a\": [\"q\\\"\\\\\\n\\u0001é\", null], \"b\": -1}"
+            "{\"a\": [\"q\\\"\\\\\\n\\u0001é\", null], \"b\": -1, \"c\": [true, false]}"
         );
-        assert_eq!(show(Format::Sexp), "(:a (\"q\\\"\\\\\n\u{1}é\" nil) :b -1)");
+        assert_eq!(
+            show(Format::Sexp),
+            "(:a (\"q\\\"\\\\\\n\\001é\" nil) :b -1 :c (t nil))"
+        );
     }
 
     #[test]

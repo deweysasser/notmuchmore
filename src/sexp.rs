@@ -157,7 +157,7 @@ fn field<'a>(name: &'a str, scope: &Scope) -> Option<Of<'a>> {
             Of {
                 name,
                 kind: Kind::Words(words),
-                all: name != "mimetype",
+                all: true,
                 matching: !is_header && name != "body",
                 wild: name != "body",
                 regex: match name {

@@ -211,15 +211,7 @@ pub fn run(
         if pass == 1 {
             job.report.found = first.then_some(found.files);
             if first && !options.quiet {
-                println!(
-                    "Found {} total files{}.",
-                    found.files,
-                    if found.files < 100 {
-                        " (that's not much mail)"
-                    } else {
-                        ""
-                    }
-                );
+                println!("Found {} total files (that's not much mail).", found.files);
             }
             refuse_empty(&store, &job, options)?;
         }

@@ -13,7 +13,14 @@ pub enum Error {
     Sql(rusqlite::Error),
 }
 
+const OUTPUT: &str = "standard output";
+
 impl Error {
+    /// Whether the result could not be written.
+    pub fn is_output(&self) -> bool {
+        matches!(self, Error::Io(p, _) if p.as_os_str() == OUTPUT)
+    }
+
     pub fn msg(text: impl Into<String>) -> Self {
         Error::Msg(text.into())
     }
@@ -34,6 +41,13 @@ impl std::error::Error for Error {}
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Error::Sql(e)
+    }
+}
+
+/// An error from writing a result, which goes to standard output.
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(OUTPUT.into(), e)
     }
 }
 

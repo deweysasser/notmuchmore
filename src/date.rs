@@ -25,6 +25,11 @@ struct Found {
 /// Seconds since the epoch, or `None` if this is not a possible date. A date
 /// without a zone counts as UTC (RFC 5322's `-0000`).
 pub fn parse(text: &str) -> Option<i64> {
+    parse_zoned(text).map(|(seconds, _)| seconds)
+}
+
+/// The same, with the zone in minutes east of Greenwich.
+pub fn parse_zoned(text: &str) -> Option<(i64, i64)> {
     if text.len() > MAX_LENGTH {
         return None;
     }
@@ -50,7 +55,8 @@ pub fn parse(text: &str) -> Option<i64> {
         60 => 1,
         _ => return None,
     };
-    Some(seconds(time) + extra - f.zone.unwrap_or(0) * 60)
+    let zone = f.zone.unwrap_or(0);
+    Some((seconds(time) + extra - zone * 60, zone))
 }
 
 fn seconds(t: NaiveDateTime) -> i64 {

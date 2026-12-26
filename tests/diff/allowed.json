@@ -86,7 +86,7 @@
   ]
  },
  "search --output=messages *": {
-  "why": "SRC-14: an ID with a space is quoted, or the line would be another query",
+  "why": "IDs with spaces are quoted",
   "exit": 0,
   "ours": [
    "id:signed@x",
@@ -135,6 +135,29 @@
    "id:date1@x",
    "id:date0@x",
    "id:date8@x",
+   "id:v@t",
+   "id:u@t",
+   "id:t@t",
+   "id:s@t",
+   "id:r@t",
+   "id:q@t",
+   "id:p@t",
+   "id:s11@x",
+   "id:e8@x",
+   "id:e7@x",
+   "id:e6@x",
+   "id:e5@x",
+   "id:e4@x",
+   "id:e3@x",
+   "id:e2@x",
+   "id:e1@x",
+   "id:s10@x",
+   "id:s7@x",
+   "id:s6@x",
+   "id:s5@x",
+   "id:s4@x",
+   "id:s3@x",
+   "id:s2@x",
    "id:notmuch-sha1-146688b62b7c69bf9282303c52e1c85b5e68994d",
    "id:url@x",
    "id:raw@x",
@@ -172,14 +195,17 @@
    "id:cs@x",
    "id:h@x",
    "id:mb@x",
+   "id:s8@x",
+   "id:s9@x",
+   "id:s1@x",
    "id:nodate@x"
   ]
  },
  "search --output=messages --format=text0 *": {
-  "why": "SRC-14: an ID with a space is quoted, or the line would be another query",
+  "why": "IDs with spaces are quoted",
   "exit": 0,
   "ours": [
-   "id:signed@x\u0000id:fwd1@x\u0000id:fwd0@x\u0000id:mime@x\u0000id:notmuch-sha1-a65fc4e96e6e3a1da5586945280877afd3dc90f1\u0000id:b1@x\u0000id:a3@x\u0000id:a2@x\u0000id:a1@x\u0000id:s@r10\u0000id:q@r9\u0000id:p@r9\u0000id:n@r8\u0000id:m@r8\u0000id:l@r7\u0000id:k@r6\u0000id:j@r6\u0000id:i@r5\u0000id:h@r5\u0000id:g@r4\u0000id:f@r4\u0000id:d@r2\u0000id:c@r2\u0000id:b@r1\u0000id:a@r1\u0000id:ref9@z\u0000id:ref8@z\u0000id:ref7@z\u0000id:ref6@z\u0000id:ref5@z\u0000id:ref4@z\u0000id:ref3@z\u0000id:ref2@z\u0000id:ref1@z\u0000id:ref0@z\u0000id:date7@x\u0000id:date10@x\u0000id:date9@x\u0000id:date6@x\u0000id:date5@x\u0000id:date4@x\u0000id:date3@x\u0000id:date2@x\u0000id:date1@x\u0000id:date0@x\u0000id:date8@x\u0000id:notmuch-sha1-146688b62b7c69bf9282303c52e1c85b5e68994d\u0000id:url@x\u0000id:raw@x\u0000id:gb@x\u0000id:name6@x\u0000id:name5@x\u0000id:name4@x\u0000id:name3@x\u0000id:name2@x\u0000id:name1@x\u0000id:name0@x\u0000id:notmuch-sha1-88b4d48298d289a80af07a56a8d734fdf79af3b4\u0000id:LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL@x\u0000id:LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL\u0000id:q\"u)ote@x\u0000id:w@x\u0000id:<v>\u0000id:<s\u0000id:\"rs\"@x\u0000id:o(p)q@x\u0000id:notmuch-sha1-3dead6bd040f7bfd305611368369cb44cac27c6a\u0000id:n@xy\u0000id:m@[1.2.3.4]\u0000id:\"k l\"\u0000id:j\u0000id:<>\u0000id:h1@x\u0000id:\"q\"@x\u0000id:g@x\u0000id:\"f@x (comment)\"\u0000id:e@x\u0000id:d@x\u0000id:<c@x\u0000id:ab@x\u0000id:cs@x\u0000id:h@x\u0000id:mb@x\u0000id:nodate@x\u0000"
+   "id:signed@x\u0000id:fwd1@x\u0000id:fwd0@x\u0000id:mime@x\u0000id:notmuch-sha1-a65fc4e96e6e3a1da5586945280877afd3dc90f1\u0000id:b1@x\u0000id:a3@x\u0000id:a2@x\u0000id:a1@x\u0000id:s@r10\u0000id:q@r9\u0000id:p@r9\u0000id:n@r8\u0000id:m@r8\u0000id:l@r7\u0000id:k@r6\u0000id:j@r6\u0000id:i@r5\u0000id:h@r5\u0000id:g@r4\u0000id:f@r4\u0000id:d@r2\u0000id:c@r2\u0000id:b@r1\u0000id:a@r1\u0000id:ref9@z\u0000id:ref8@z\u0000id:ref7@z\u0000id:ref6@z\u0000id:ref5@z\u0000id:ref4@z\u0000id:ref3@z\u0000id:ref2@z\u0000id:ref1@z\u0000id:ref0@z\u0000id:date7@x\u0000id:date10@x\u0000id:date9@x\u0000id:date6@x\u0000id:date5@x\u0000id:date4@x\u0000id:date3@x\u0000id:date2@x\u0000id:date1@x\u0000id:date0@x\u0000id:date8@x\u0000id:v@t\u0000id:u@t\u0000id:t@t\u0000id:s@t\u0000id:r@t\u0000id:q@t\u0000id:p@t\u0000id:s11@x\u0000id:e8@x\u0000id:e7@x\u0000id:e6@x\u0000id:e5@x\u0000id:e4@x\u0000id:e3@x\u0000id:e2@x\u0000id:e1@x\u0000id:s10@x\u0000id:s7@x\u0000id:s6@x\u0000id:s5@x\u0000id:s4@x\u0000id:s3@x\u0000id:s2@x\u0000id:notmuch-sha1-146688b62b7c69bf9282303c52e1c85b5e68994d\u0000id:url@x\u0000id:raw@x\u0000id:gb@x\u0000id:name6@x\u0000id:name5@x\u0000id:name4@x\u0000id:name3@x\u0000id:name2@x\u0000id:name1@x\u0000id:name0@x\u0000id:notmuch-sha1-88b4d48298d289a80af07a56a8d734fdf79af3b4\u0000id:LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL@x\u0000id:LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL\u0000id:q\"u)ote@x\u0000id:w@x\u0000id:<v>\u0000id:<s\u0000id:\"rs\"@x\u0000id:o(p)q@x\u0000id:notmuch-sha1-3dead6bd040f7bfd305611368369cb44cac27c6a\u0000id:n@xy\u0000id:m@[1.2.3.4]\u0000id:\"k l\"\u0000id:j\u0000id:<>\u0000id:h1@x\u0000id:\"q\"@x\u0000id:g@x\u0000id:\"f@x (comment)\"\u0000id:e@x\u0000id:d@x\u0000id:<c@x\u0000id:ab@x\u0000id:cs@x\u0000id:h@x\u0000id:mb@x\u0000id:s8@x\u0000id:s9@x\u0000id:s1@x\u0000id:nodate@x\u0000"
   ]
  },
  "count -- subject:\"/^$/\"": {
@@ -218,6 +244,481 @@
    "\"a3@x\",",
    "\"a2@x\",",
    "\"a1@x\"]"
+  ]
+ },
+ "show --format=text -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "",
+   "message{ id:s6@x depth:0 match:1 excluded:0 filename:ROOT/show/6",
+   "",
+   "header{",
+   "Shown <s@x> (October 10) (inbox unread)",
+   "Subject: noboundary",
+   "From: Shown <s@x>",
+   "Date: Sat, 10 Oct 2026 00:44:00 +0000",
+   "",
+   "header}",
+   "",
+   "body{",
+   "",
+   "part{ ID: 1, Content-type: text/plain",
+   "plain stuff",
+   "",
+   "part}",
+   "",
+   "body}",
+   "",
+   "message}"
+  ]
+ },
+ "show --format=json -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+  ]
+ },
+ "show --format=sexp -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "((((:id \"s6@x\" :match t :excluded nil :filename (\"ROOT/show/6\") :timestamp 1791593040 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"plain stuff\\n\")) :crypto () :headers (:Subject \"noboundary\" :From \"Shown <s@x>\" :Date \"Sat, 10 Oct 2026 00:44:00 +0000\")) ())))"
+  ]
+ },
+ "show --format=json --include-html -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+  ]
+ },
+ "show --part=0 --format=json -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": [\"ROOT/show/6\"], \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}"
+  ]
+ },
+ "show --part=1 -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "plain stuff"
+  ]
+ },
+ "show --part=1 --format=json -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}"
+  ]
+ },
+ "show --format=json --format-version=2 -- id:s6@x": {
+  "why": "A container without a boundary is shown as text, or its content would be lost",
+  "exit": 0,
+  "ours": [
+   "[[[{\"id\": \"s6@x\", \"match\": true, \"excluded\": false, \"filename\": \"ROOT/show/6\", \"timestamp\": 1791593040, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"plain stuff\\n\"}], \"headers\": {\"Subject\": \"noboundary\", \"From\": \"Shown <s@x>\", \"Date\": \"Sat, 10 Oct 2026 00:44:00 +0000\"}}, []]]]"
+  ]
+ },
+ "show --format=text -- id:s11@x": {
+  "why": "No (null) for a missing header",
+  "exit": 0,
+  "ours": [
+   "",
+   "message{ id:s11@x depth:0 match:1 excluded:0 filename:ROOT/show/11",
+   "",
+   "header{",
+   " (October 10) (inbox unread)",
+   "Subject: nobody",
+   "From: ",
+   "Date: Sat, 10 Oct 2026 00:55:00 +0000",
+   "",
+   "header}",
+   "",
+   "body{",
+   "",
+   "part{ ID: 1, Content-type: text/plain",
+   "",
+   "",
+   "part}",
+   "",
+   "body}",
+   "",
+   "message}"
+  ]
+ },
+ "show --format=text --body=false -- id:s11@x": {
+  "why": "No (null) for a missing header",
+  "exit": 0,
+  "ours": [
+   "",
+   "message{ id:s11@x depth:0 match:1 excluded:0 filename:ROOT/show/11",
+   "",
+   "header{",
+   " (October 10) (inbox unread)",
+   "Subject: nobody",
+   "From: ",
+   "Date: Sat, 10 Oct 2026 00:55:00 +0000",
+   "",
+   "header}",
+   "",
+   "message}"
+  ]
+ },
+ "show --part=1 -- id:s9@x": {
+  "why": "Raw parts are the exact bytes; notmuch adds a line break",
+  "exit": 0,
+  "ours": [
+   "Content-Type: multipart/mixed; boundary=A",
+   "",
+   "--A",
+   "",
+   "no header",
+   "--A",
+   "Content-Type: message/rfc822",
+   "Content-Disposition: attachment",
+   "",
+   "From: in@x",
+   "To: t@x",
+   "Subject: inner",
+   "Date: Tue, 1 Dec 2026 10:00:00 +0000",
+   "Content-Type: multipart/mixed; boundary=C",
+   "",
+   "--C",
+   "Content-Type: text/plain",
+   "",
+   "one",
+   "--C",
+   "Content-Type: text/html",
+   "",
+   "<b>two</b>",
+   "--C--",
+   "--A--"
+  ]
+ },
+ "show --part=3 -- id:s9@x": {
+  "why": "Raw parts are the exact bytes; notmuch adds a line break",
+  "exit": 0,
+  "ours": [
+   "From: in@x",
+   "To: t@x",
+   "Subject: inner",
+   "Date: Tue, 1 Dec 2026 10:00:00 +0000",
+   "Content-Type: multipart/mixed; boundary=C",
+   "",
+   "--C",
+   "Content-Type: text/plain",
+   "",
+   "one",
+   "--C",
+   "Content-Type: text/html",
+   "",
+   "<b>two</b>",
+   "--C--"
+  ]
+ },
+ "show --part=4 -- id:s9@x": {
+  "why": "Raw parts are the exact bytes; notmuch adds a line break",
+  "exit": 0,
+  "ours": [
+   "Content-Type: multipart/mixed; boundary=C",
+   "",
+   "--C",
+   "Content-Type: text/plain",
+   "",
+   "one",
+   "--C",
+   "Content-Type: text/html",
+   "",
+   "<b>two</b>",
+   "--C--"
+  ]
+ },
+ "show --part=1 -- id:mime@x": {
+  "why": "Raw parts are the exact bytes; notmuch adds a line break",
+  "exit": 0,
+  "ours": [
+   "Content-Type: multipart/mixed; boundary=B",
+   "",
+   "--B",
+   "Content-Type: multipart/alternative; boundary=C",
+   "",
+   "--C",
+   "Content-Type: text/plain",
+   "",
+   "plainword",
+   "--C",
+   "Content-Type: text/html",
+   "",
+   "<html><b class=\"attrword\">htmlword</b></html>",
+   "--C--",
+   "--B",
+   "Content-Type: application/pdf; name=\"report.pdf\"",
+   "Content-Disposition: attachment; filename=\"report-final.pdf\"",
+   "Content-Transfer-Encoding: base64",
+   "",
+   "aGVsbG8=",
+   "--B",
+   "Content-Type: text/plain",
+   "Content-Disposition: attachment; filename=\"notes.txt\"",
+   "",
+   "attachedtextword",
+   "--B",
+   "Content-Type: message/rfc822",
+   "",
+   "From: inner@example.com",
+   "Subject: innersubj",
+   "Message-ID: <inner@x>",
+   "",
+   "innerbody",
+   "--B--"
+  ]
+ },
+ "show --part=2 -- id:mime@x": {
+  "why": "Raw parts are the exact bytes; notmuch adds a line break",
+  "exit": 0,
+  "ours": [
+   "Content-Type: multipart/alternative; boundary=C",
+   "",
+   "--C",
+   "Content-Type: text/plain",
+   "",
+   "plainword",
+   "--C",
+   "Content-Type: text/html",
+   "",
+   "<html><b class=\"attrword\">htmlword</b></html>",
+   "--C--"
+  ]
+ },
+ "reply -- id:s5@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: signed",
+   "To: Shown <s@x>",
+   "In-Reply-To: <s5@x>",
+   "References: <s5@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:43:00 +0000, Shown <s@x> wrote:",
+   "> sig text"
+  ]
+ },
+ "reply --reply-to=sender -- id:s5@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: signed",
+   "To: Shown <s@x>",
+   "In-Reply-To: <s5@x>",
+   "References: <s5@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:43:00 +0000, Shown <s@x> wrote:",
+   "> sig text"
+  ]
+ },
+ "reply -- id:s9@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: nested",
+   "To: Shown <s@x>",
+   "In-Reply-To: <s9@x>",
+   "References: <s9@x>",
+   "",
+   "On Fri, 2 Jan 2026 10:00:00 +0000, Shown <s@x> wrote:",
+   "> no header",
+   "> From: in@x",
+   "> To: t@x",
+   "> Subject: inner",
+   "> Date: Tue, 01 Dec 2026 10:00:00 +0000",
+   ">",
+   "> one",
+   "Non-text part: text/html"
+  ]
+ },
+ "reply --reply-to=sender -- id:s9@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: nested",
+   "To: Shown <s@x>",
+   "In-Reply-To: <s9@x>",
+   "References: <s9@x>",
+   "",
+   "On Fri, 2 Jan 2026 10:00:00 +0000, Shown <s@x> wrote:",
+   "> no header",
+   "> From: in@x",
+   "> To: t@x",
+   "> Subject: inner",
+   "> Date: Tue, 01 Dec 2026 10:00:00 +0000",
+   ">",
+   "> one",
+   "Non-text part: text/html"
+  ]
+ },
+ "reply -- id:mime@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: attach",
+   "To: Alice Smith <alice@example.com>",
+   "In-Reply-To: <mime@x>",
+   "References: <mime@x>",
+   "",
+   "On Tue, 06 Dec 2026 10:00:00 +0000, Alice Smith <alice@example.com> wrote:",
+   "> plainword",
+   "Non-text part: text/html",
+   "Attachment: report-final.pdf (application/pdf)",
+   "Attachment: notes.txt (text/plain)",
+   "> From: inner@example.com",
+   "> Subject: innersubj",
+   "> Date: Thu, 01 Jan 1970 00:00:00 +0000",
+   ">",
+   "> innerbody"
+  ]
+ },
+ "reply --reply-to=sender -- id:mime@x": {
+  "why": "Parts are kept apart, and every attachment is only named",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: attach",
+   "To: Alice Smith <alice@example.com>",
+   "In-Reply-To: <mime@x>",
+   "References: <mime@x>",
+   "",
+   "On Tue, 06 Dec 2026 10:00:00 +0000, Alice Smith <alice@example.com> wrote:",
+   "> plainword",
+   "Non-text part: text/html",
+   "Attachment: report-final.pdf (application/pdf)",
+   "Attachment: notes.txt (text/plain)",
+   "> From: inner@example.com",
+   "> Subject: innersubj",
+   "> Date: Thu, 01 Jan 1970 00:00:00 +0000",
+   ">",
+   "> innerbody"
+  ]
+ },
+ "reply -- id:s10@x": {
+  "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: =?utf-8?B?Q8Op?= x",
+   "To: \"Doe, Jane\" <j@x>, \"a.b c\" <a@x>, g1@x, G <g2@x>",
+   "Cc: =?utf-8?B?SsO2cmc=?= <j@y>",
+   "In-Reply-To: <s10@x>",
+   "References: <s10@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:46:00 +0000, \"Doe, Jane\" <j@x> wrote:",
+   "> \ttab \u0001 \"q\" \\ end"
+  ]
+ },
+ "reply --reply-to=sender -- id:s10@x": {
+  "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: =?utf-8?B?Q8Op?= x",
+   "To: \"Doe, Jane\" <j@x>",
+   "In-Reply-To: <s10@x>",
+   "References: <s10@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:46:00 +0000, \"Doe, Jane\" <j@x> wrote:",
+   "> \ttab \u0001 \"q\" \\ end"
+  ]
+ },
+ "reply --format=headers-only -- id:s10@x": {
+  "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
+  "exit": 0,
+  "ours": [
+   "In-Reply-To: <s10@x>",
+   "References: <s10@x>",
+   "To: \"Doe, Jane\" <j@x>, \"a.b c\" <a@x>, g1@x, G <g2@x>",
+   "Cc: =?utf-8?B?SsO2cmc=?= <j@y>",
+   ""
+  ]
+ },
+ "reply --format=json -- id:s10@x": {
+  "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
+  "exit": 0,
+  "ours": [
+   "{\"reply-headers\": {\"Subject\": \"Re: C\u00e9 x\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\", \"Cc\": \"J\u00f6rg <j@y>\", \"In-reply-to\": \"<s10@x>\", \"References\": \"<s10@x>\"}, \"original\": {\"id\": \"s10@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/show/10\"], \"timestamp\": 1791593160, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"\\ttab \\u0001 \\\"q\\\" \\\\ end\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"C\u00e9 x\", \"From\": \"\\\"Doe, Jane\\\" <j@x>\", \"To\": \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\", \"Cc\": \"J\u00f6rg <j@y>, a@x\", \"Date\": \"Sat, 10 Oct 2026 00:46:00 +0000\"}}}"
+  ]
+ },
+ "reply --format=sexp -- id:s10@x": {
+  "why": "Headers are encoded as UTF-8, and nobody is in both To and Cc",
+  "exit": 0,
+  "ours": [
+   "(:reply-headers (:Subject \"Re: C\u00e9 x\" :From \"Me Myself <me@example.org>\" :To \"\\\"Doe, Jane\\\" <j@x>, \\\"a.b c\\\" <a@x>, g1@x, G <g2@x>\" :Cc \"J\u00f6rg <j@y>\" :In-reply-to \"<s10@x>\" :References \"<s10@x>\") :original (:id \"s10@x\" :match nil :excluded nil :filename (\"ROOT/show/10\") :timestamp 1791593160 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"\\011tab \\001 \\\"q\\\" \\\\ end\\n\")) :crypto () :headers (:Subject \"C\u00e9 x\" :From \"\\\"Doe, Jane\\\" <j@x>\" :To \"\\\"a.b c\\\" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients: ;\" :Cc \"J\u00f6rg <j@y>, a@x\" :Date \"Sat, 10 Oct 2026 00:46:00 +0000\")))"
+  ]
+ },
+ "reply -- id:e7@x": {
+  "why": "In-Reply-To stands in for missing References (RFC 5322)",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: answer",
+   "To: L <l@x>",
+   "In-Reply-To: <e7@x>",
+   "References: <only@x> <e7@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:53:00 +0000, L <l@x> wrote:",
+   "> text",
+   "> ",
+   "> > quoted",
+   "> -- ",
+   "> sig"
+  ]
+ },
+ "reply --reply-to=sender -- id:e7@x": {
+  "why": "In-Reply-To stands in for missing References (RFC 5322)",
+  "exit": 0,
+  "ours": [
+   "From: Me Myself <me@example.org>",
+   "Subject: Re: answer",
+   "To: L <l@x>",
+   "In-Reply-To: <e7@x>",
+   "References: <only@x> <e7@x>",
+   "",
+   "On Sat, 10 Oct 2026 00:53:00 +0000, L <l@x> wrote:",
+   "> text",
+   "> ",
+   "> > quoted",
+   "> -- ",
+   "> sig"
+  ]
+ },
+ "reply --format=headers-only -- id:e7@x": {
+  "why": "In-Reply-To stands in for missing References (RFC 5322)",
+  "exit": 0,
+  "ours": [
+   "In-Reply-To: <e7@x>",
+   "References: <only@x> <e7@x>",
+   "To: L <l@x>",
+   ""
+  ]
+ },
+ "reply --format=json -- id:e7@x": {
+  "why": "In-Reply-To stands in for missing References (RFC 5322)",
+  "exit": 0,
+  "ours": [
+   "{\"reply-headers\": {\"Subject\": \"Re: answer\", \"From\": \"Me Myself <me@example.org>\", \"To\": \"L <l@x>\", \"In-reply-to\": \"<e7@x>\", \"References\": \"<only@x> <e7@x>\"}, \"original\": {\"id\": \"e7@x\", \"match\": false, \"excluded\": false, \"filename\": [\"ROOT/reply/7\"], \"timestamp\": 1791593580, \"date_relative\": \"October 10\", \"tags\": [\"inbox\", \"unread\"], \"duplicate\": 1, \"body\": [{\"id\": 1, \"content-type\": \"text/plain\", \"content\": \"text\\n\\n> quoted\\n-- \\nsig\\n\"}], \"crypto\": {}, \"headers\": {\"Subject\": \"answer\", \"From\": \"L <l@x>\", \"To\": \"me@example.org\", \"Date\": \"Sat, 10 Oct 2026 00:53:00 +0000\"}}}"
+  ]
+ },
+ "reply --format=sexp -- id:e7@x": {
+  "why": "In-Reply-To stands in for missing References (RFC 5322)",
+  "exit": 0,
+  "ours": [
+   "(:reply-headers (:Subject \"Re: answer\" :From \"Me Myself <me@example.org>\" :To \"L <l@x>\" :In-reply-to \"<e7@x>\" :References \"<only@x> <e7@x>\") :original (:id \"e7@x\" :match nil :excluded nil :filename (\"ROOT/reply/7\") :timestamp 1791593580 :date_relative \"October 10\" :tags (\"inbox\" \"unread\") :duplicate 1 :body ((:id 1 :content-type \"text/plain\" :content \"text\\n\\n> quoted\\n-- \\nsig\\n\")) :crypto () :headers (:Subject \"answer\" :From \"L <l@x>\" :To \"me@example.org\" :Date \"Sat, 10 Oct 2026 00:53:00 +0000\")))"
   ]
  }
 }

@@ -1,13 +1,17 @@
 //! Commands and their options (§11).
 
+use notmuchmore::address::{self, Dedup};
 use notmuchmore::config::{Config, Env, write_atomically};
 use notmuchmore::dump::{self, Include, RestoreOptions};
 use notmuchmore::emit::{Format, ListWriter};
 use notmuchmore::error::{Error, Result};
 use notmuchmore::new::{self, NewOptions, Report};
 use notmuchmore::query::{self, Node, Scope};
+use notmuchmore::render::Body;
+use notmuchmore::reply;
 use notmuchmore::search::{Exclude, Search, Window, thread_name};
 use notmuchmore::sexp;
+use notmuchmore::show::{self, Shower};
 use notmuchmore::store::{self, FilePath, Store};
 use notmuchmore::tagop::{self, Change, TagOp};
 use std::ffi::{OsStr, OsString};
@@ -23,6 +27,9 @@ Usage: notmuchmore [--config=FILE] [--uuid=ID] <command> [options] [--] [terms]
 Commands:
   new        Find and index new, moved and deleted mail
   search     List threads, messages, files or tags that match
+  show       Show messages, or parts of them
+  address    List senders or recipients
+  reply      Write a template for an answer
   count      Count matches
   tag        Add and remove tags
   dump       Write tags, properties and settings as text
@@ -221,6 +228,9 @@ pub fn run(args: &[OsString]) -> Result<u8> {
     let run: fn(&mut Context, &[OsString]) -> Result<u8> = match command.as_ref() {
         "new" => cmd_new,
         "search" => cmd_search,
+        "show" => cmd_show,
+        "address" => cmd_address,
+        "reply" => cmd_reply,
         "count" => cmd_count,
         "tag" => cmd_tag,
         "dump" => cmd_dump,
@@ -265,7 +275,8 @@ impl<W: Write> Write for Visible<W> {
         let mut shown = Vec::with_capacity(data.len());
         for &b in data {
             shown.push(match b {
-                b'\n' | b'\t' => b,
+                // `show` marks its sections with form feeds.
+                b'\n' | b'\t' | 0x0c => b,
                 0..0x20 | 0x7f => b'?',
                 // U+0080 to U+009F, which become U+00BF.
                 0x80..0xa0 if self.last == 0xc2 => 0xbf,
@@ -291,7 +302,7 @@ fn stdout() -> BufWriter<Box<dyn Write>> {
 }
 
 fn write_error(e: io::Error) -> Error {
-    Error::Io("standard output".into(), e)
+    e.into()
 }
 
 fn open_input(o: &Options) -> Result<Box<dyn Read>> {
@@ -308,6 +319,13 @@ fn open_input(o: &Options) -> Result<Box<dyn Read>> {
 fn is_sexp(o: &Options) -> Result<bool> {
     o.choice("query", &[("infix", false), ("sexp", true)], false)
 }
+
+const STYLES: &[(&str, Style)] = &[
+    ("text", Style::Text),
+    ("text0", Style::Text0),
+    ("json", Style::Structured(Format::Json)),
+    ("sexp", Style::Structured(Format::Sexp)),
+];
 
 const EXCLUDE: &[(&str, Exclude)] = &[
     ("true", Exclude::True),
@@ -479,27 +497,12 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     ];
     let o = Options::parse(args, &takes, &[])?;
     ctx.sexp = is_sexp(&o)?;
-    if o.rest.iter().all(|w| w.as_bytes().trim_ascii().is_empty()) {
-        return Err(Error::msg(
-            "Error: notmuchmore search requires at least one search term.",
-        ));
-    }
-    let styles = [
-        ("text", Style::Text),
-        ("text0", Style::Text0),
-        ("json", Style::Structured(Format::Json)),
-        ("sexp", Style::Structured(Format::Sexp)),
-    ];
-    let style = o.choice("format", &styles, Style::Text)?;
-    let version = o.number("format-version")?;
-    match version {
-        Some(v) if v < 1 => return Ok(20),
-        Some(v) if v > 5 => {
-            eprintln!("Error: format version {v} is newer than this program knows (5).");
-            return Ok(21);
-        }
-        _ => {}
-    }
+    need_terms(&o, "search")?;
+    let style = o.choice("format", STYLES, Style::Text)?;
+    let version = match format_version(&o)? {
+        Ok(v) => v,
+        Err(code) => return Ok(code),
+    };
     let outputs = ["summary", "threads", "messages", "files", "tags"].map(|n| (n, n));
     let what = o.choice("output", &outputs, "summary")?;
     let oldest = o.choice(
@@ -543,7 +546,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                 if let Style::Structured(f) = style {
                     let mut list = ListWriter::new(out, f);
                     search.summaries(window, separators, |s| {
-                        list.item(&s.value(version != Some(1))).map_err(write_error)
+                        list.item(&s.value(version > 1)).map_err(write_error)
                     })?;
                     return list.finish().map_err(write_error);
                 }
@@ -569,6 +572,270 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
                 _ => search.tags()?.iter().try_for_each(|t| items.item("", t))?,
             }
             items.finish()
+        })
+    })?;
+    Ok(0)
+}
+
+/// The structured output format to write, or else the exit code.
+fn format_version(o: &Options) -> Result<std::result::Result<i64, u8>> {
+    Ok(match o.number("format-version")?.unwrap_or(5) {
+        v if v < 1 => {
+            eprintln!("Error: format version {v} is no longer supported. The oldest is 1.");
+            Err(20)
+        }
+        v if v > 5 => {
+            eprintln!("Error: format version {v} is newer than this program knows (5).");
+            Err(21)
+        }
+        v => Ok(v),
+    })
+}
+
+/// Encrypted mail is outside what this program does. Say so rather than
+/// showing the message as if it had been checked.
+fn warn_about_crypto(o: &Options) -> Result<()> {
+    let modes = [
+        ("false", false),
+        ("auto", false),
+        ("true", true),
+        ("stash", true),
+    ];
+    if o.choice("decrypt", &modes, false)? || o.flag("verify", false) {
+        eprintln!(
+            "Warning: notmuchmore cannot decrypt mail or check signatures. It is shown as it is."
+        );
+    }
+    Ok(())
+}
+
+fn cmd_show(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    let takes = [
+        "format",
+        "format-version",
+        "part",
+        "duplicate",
+        "sort",
+        "offset",
+        "limit",
+        "decrypt",
+        "query",
+    ];
+    let flags = ["entire-thread", "exclude", "body", "include-html", "verify"];
+    let o = Options::parse(args, &takes, &flags)?;
+    ctx.sexp = is_sexp(&o)?;
+    need_terms(&o, "show")?;
+    let version = match format_version(&o)? {
+        Ok(v) => v,
+        Err(code) => return Ok(code),
+    };
+    warn_about_crypto(&o)?;
+    // Negative numbers stand for none, as in notmuch.
+    let number = |name| Ok::<_, Error>(o.number(name)?.and_then(|n| usize::try_from(n).ok()));
+    let part = number("part")?;
+    let duplicate = number("duplicate")?.filter(|n| *n > 0);
+    let styles = [
+        ("text", show::Style::Text),
+        ("json", show::Style::Structured(Format::Json)),
+        ("sexp", show::Style::Structured(Format::Sexp)),
+        ("mbox", show::Style::Mbox),
+        ("raw", show::Style::Raw),
+    ];
+    let usual = match part {
+        Some(_) => show::Style::Raw,
+        None => show::Style::Text,
+    };
+    let style = o.choice("format", &styles, usual)?;
+    if part.is_some_and(|p| p > 0) && style == show::Style::Mbox {
+        return Err(Error::msg(
+            "Error: specifying parts is incompatible with mbox output format.",
+        ));
+    }
+    let limit = o.number("limit")?;
+    let sorts = [("newest-first", false), ("oldest-first", true)];
+    let oldest = o.choice("sort", &sorts, false)?;
+    let html = o.flag("include-html", false);
+    let options = show::Options {
+        style,
+        version,
+        entire_thread: o.flag("entire-thread", matches!(style, show::Style::Structured(_))),
+        part,
+        duplicate,
+        body: o.flag("body", true).then_some(Body { html }),
+        extra_headers: ctx.config.list("show.extra_headers"),
+        window: Window {
+            offset: o.number("offset")?.unwrap_or(0),
+            limit: limit.and_then(|n| u64::try_from(n).ok()),
+        },
+    };
+    let single = part.is_some() || duplicate.is_some() || style == show::Style::Raw;
+    // One message that was asked for by name is shown even if it is excluded.
+    let exclude = match (single, o.flag("exclude", true)) {
+        (true, _) => Exclude::False,
+        (_, true) => Exclude::True,
+        (_, false) => Exclude::Flag,
+    };
+    let store = ctx.open()?;
+    let node = ctx.parse(&o.query()?)?;
+    let root = ctx.config.paths()?.mail_root;
+    let mut good = true;
+    output(|out| {
+        store.read(|c| {
+            let mut search =
+                Search::new(c, &node, exclude, &ctx.config.list("search.exclude_tags"))?;
+            search.oldest_first = oldest;
+            let shower = Shower {
+                c,
+                root: &root,
+                options: &options,
+            };
+            if single {
+                shower.show_single(&search, out)
+            } else {
+                good = shower.show_threads(&search, out)?;
+                Ok(())
+            }
+        })
+    })?;
+    Ok(u8::from(!good))
+}
+
+fn need_terms(o: &Options, command: &str) -> Result<()> {
+    if o.rest.iter().all(|w| w.as_bytes().trim_ascii().is_empty()) {
+        return Err(Error::msg(format!(
+            "Error: notmuchmore {command} requires at least one search term."
+        )));
+    }
+    Ok(())
+}
+
+fn cmd_address(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    let takes = [
+        "format",
+        "format-version",
+        "output",
+        "sort",
+        "exclude",
+        "deduplicate",
+        "query",
+    ];
+    let o = Options::parse(args, &takes, &[])?;
+    ctx.sexp = is_sexp(&o)?;
+    need_terms(&o, "address")?;
+    let style = o.choice("format", STYLES, Style::Text)?;
+    if let Err(code) = format_version(&o)? {
+        return Ok(code);
+    }
+    let outputs = o.all("output");
+    if let Some(bad) = outputs
+        .iter()
+        .find(|w| !["sender", "recipients", "count", "address"].contains(&w.as_str()))
+    {
+        return Err(Error::msg(format!(
+            "Option --output must be one of: sender, recipients, count, address. Not '{bad}'."
+        )));
+    }
+    let has = |w: &str| outputs.iter().any(|o| o == w);
+    let dedup = [
+        ("no", Dedup::No),
+        ("mailbox", Dedup::Mailbox),
+        ("address", Dedup::Address),
+    ];
+    let options = address::Options {
+        sender: has("sender") || !has("recipients"),
+        recipients: has("recipients"),
+        count: has("count"),
+        address_only: has("address"),
+        dedup: o.choice("deduplicate", &dedup, Dedup::Mailbox)?,
+    };
+    if options.count && options.dedup == Dedup::No {
+        return Err(Error::msg(
+            "Error: --output=count is not applicable with --deduplicate=no.",
+        ));
+    }
+    let sorts = [("newest-first", false), ("oldest-first", true)];
+    let oldest = o.choice("sort", &sorts, false)?;
+    let exclude = o.choice("exclude", EXCLUDE, Exclude::True)?;
+    let store = ctx.open()?;
+    let node = ctx.parse(&o.query()?)?;
+    let root = ctx.config.paths()?.mail_root;
+    output(|out| {
+        store.read(|c| {
+            let mut search =
+                Search::new(c, &node, exclude, &ctx.config.list("search.exclude_tags"))?;
+            search.oldest_first = oldest;
+            if let Style::Structured(f) = style {
+                let mut list = ListWriter::new(out, f);
+                address::addresses(c, &root, &search, &options, |a| {
+                    Ok(list.item(&a.value(&options))?)
+                })?;
+                return Ok(list.finish()?);
+            }
+            let mut items = Items::new(style, out);
+            address::addresses(c, &root, &search, &options, |a| {
+                items.item("", a.text(&options).as_bytes())
+            })
+        })
+    })?;
+    Ok(0)
+}
+
+fn cmd_reply(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    let takes = [
+        "format",
+        "format-version",
+        "reply-to",
+        "decrypt",
+        "duplicate",
+        "query",
+    ];
+    let o = Options::parse(args, &takes, &[])?;
+    ctx.sexp = is_sexp(&o)?;
+    need_terms(&o, "reply")?;
+    let styles = [
+        ("default", reply::Style::Default),
+        ("headers-only", reply::Style::HeadersOnly),
+        ("json", reply::Style::Structured(Format::Json)),
+        ("sexp", reply::Style::Structured(Format::Sexp)),
+    ];
+    let style = o.choice("format", &styles, reply::Style::Default)?;
+    let version = match format_version(&o)? {
+        Ok(v) => v,
+        Err(code) => return Ok(code),
+    };
+    warn_about_crypto(&o)?;
+    let all = o.choice("reply-to", &[("all", true), ("sender", false)], true)?;
+    let duplicate = o.number("duplicate")?;
+    let options = show::Options {
+        style: show::Style::Text,
+        version,
+        entire_thread: false,
+        part: None,
+        duplicate: duplicate
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0),
+        body: Some(Body { html: false }),
+        extra_headers: ctx.config.list("show.extra_headers"),
+        window: Window::default(),
+    };
+    let mut addresses = ctx.config.list("user.primary_email");
+    addresses.extend(ctx.config.list("user.other_email"));
+    let user = reply::User {
+        name: ctx.config.get("user.name").unwrap_or_default(),
+        addresses,
+    };
+    let store = ctx.open()?;
+    let node = ctx.parse(&o.query()?)?;
+    let root = ctx.config.paths()?.mail_root;
+    output(|out| {
+        store.read(|c| {
+            let search = Search::new(c, &node, Exclude::False, &[])?;
+            let shower = Shower {
+                c,
+                root: &root,
+                options: &options,
+            };
+            reply::reply(&shower, &search, &user, style, all, out)
         })
     })?;
     Ok(0)

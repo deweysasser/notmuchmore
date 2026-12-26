@@ -15,6 +15,7 @@ pub const MAX_HEADER_BYTES: usize = 1 << 20;
 pub const MAX_REFERENCES: usize = 100;
 
 /// The fields of one header block, unparsed.
+#[derive(Default)]
 pub struct Fields<'a> {
     fields: Vec<(&'a [u8], &'a [u8])>,
 }
@@ -81,6 +82,23 @@ impl<'a> Fields<'a> {
             .iter()
             .any(|n| self.first(n).is_some_and(|v| !v.trim_ascii().is_empty()))
     }
+}
+
+/// The `Content-*` fields of a header block, as they are.
+pub fn content_fields(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, value) in Fields::read(raw).unwrap_or_default().fields {
+        let start = name.get(..8).unwrap_or_default();
+        if start.eq_ignore_ascii_case(b"content-") {
+            out.extend_from_slice(name);
+            out.push(b':');
+            out.extend_from_slice(value);
+        }
+    }
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out
 }
 
 /// Skips white space and nested `(comments)`.

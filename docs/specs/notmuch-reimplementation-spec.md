@@ -712,14 +712,15 @@ head   = field | and | or | not | modifier | saved-query-name
 | from, subject | and | text | ✓ | ✓ | ✓ |
 | id, mid | or | exact | – | ✓ | ✓ |
 | is, tag | and | exact | ✓ | ✓ | ✓ |
-| mimetype | or | text | ✓ | ✓ | – |
+| mimetype | and | text | ✓ | ✓ | – |
 | path | or | exact | – | ✓ | ✓ |
 | property | and | exact | ✓ | ✓ | ✓ |
 | thread | or | exact | ✓ | ✓ | ✓ |
 | to | and | text | ✓ | ✓ | – |
 
 The docs list `folder` as a phrase field; index observation shows exact
-storage. **[D/O]** Note that `(tag a b)` is **AND** here but OR in infix.
+storage. **[D/O]** They give `or` for `mimetype`, but 0.38.3 uses `and`, and so do
+we. **[O]** Note that `(tag a b)` is **AND** here but OR in infix.
 
 **Modifiers [D]**
 

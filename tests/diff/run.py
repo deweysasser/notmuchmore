@@ -18,6 +18,7 @@ path={root}
 [user]
 name=Me Myself
 primary_email=me@example.org
+other_email=alias@example.org;third@example.org
 [new]
 tags=unread;inbox;
 ignore=.git;/.*[.]skip$/
@@ -122,6 +123,41 @@ def build(root):
     m("asia/3", "From: a@x", "Subject: url", "Message-ID: <url@x>", "", "https://ex.com/" + "q" * 70 + "/view")
     m("names/nofrom", "From:", "Subject:", "Message-ID: <nofrom@x>", "", "n")
     m("names/onlyto", "To: x@y", "", "n")
+
+    # Forms of a message for `show` and `reply`.
+    from_, ct = "From: Shown <s@x>", "Content-Type: "
+    m("show/1", from_, "To: b@x", "Cc: c@x, D <d@x>", "Bcc: e@x", "Reply-To: r@x", "Subject: hdrs", "List-Id: <l.x>",
+      "Date: Thu, 1 Jan 2026 10:00:00 -0500", "Message-ID: <s1@x>", "", "From here", ">From there")
+    m("show/2", from_, "Subject: qp", "Message-ID: <s2@x>", ct + "text/plain; charset=iso-8859-1",
+      "Content-Transfer-Encoding: quoted-printable", "Content-ID: <cid@x>", "", "caf=E9 =", "soft")
+    m("show/3", from_, "Subject: html", "Message-ID: <s3@x>", ct + "text/html; charset=utf-8", "", "<p>h\u00e9</p>")
+    m("show/4", from_, "Subject: bin", "Message-ID: <s4@x>", ct + 'IMAGE/PNG; name="p q.png"',
+      "Content-Disposition: INLINE", "Content-Transfer-Encoding: Base64", "", "aGVs", "bG8=")
+    m("show/5", from_, "Subject: signed", "Message-ID: <s5@x>", ct + "multipart/signed; boundary=B", "", "preamble", "--B",
+      ct + "text/plain", "", "sig text", "--B", ct + "application/pgp-signature", "", "sig", "--B--", "epilogue")
+    m("show/6", from_, "Subject: noboundary", "Message-ID: <s6@x>", ct + "multipart/mixed", "", "plain stuff")
+    m("show/7", from_, "Subject: no parts", "Message-ID: <s7@x>", ct + "multipart/mixed; boundary=Z", "", "--Z--")
+    m("show/8", b"From: a@x\r\nDate: Sat, 3 Jan 2026 10:00:00 +0000\r\nSubject: crlf\r\nMessage-ID: <s8@x>\r\n\r\nline1\r\nline2\r")
+    m("show/9", from_, "Subject: nested", "Date: Fri, 2 Jan 2026 10:00:00 +0000", "Message-ID: <s9@x>", ct + "multipart/mixed; boundary=A", "", "--A", "",
+      "no header", "--A", ct + "message/rfc822", 'Content-Disposition: attachment', "",
+      "From: in@x", "To: t@x", "Subject: inner", "Date: Tue, 1 Dec 2026 10:00:00 +0000", ct + "multipart/mixed; boundary=C", "",
+      "--C", ct + "text/plain", "", "one", "--C", ct + "text/html", "", "<b>two</b>", "--C--", "--A--")
+    m("show/10", 'From: "Doe, Jane" <j@x>', 'To: "a.b c" <a@x>, Team: g1@x, G <g2@x>;, undisclosed-recipients:;', "Cc: =?utf-8?q?J=C3=B6rg?= <j@y>,",
+      " a@x", "Subject: =?utf-8?q?C=C3=A9?= x", "Message-ID: <s10@x>", "", "\ttab \x01 \"q\" \\ end")
+    refs = " ".join("<reference-number-%d@example.org>" % i for i in range(9))
+    for n, lines in enumerate([
+        ["From: Ann <ann@x>", "To: Me <ME@example.org>, Bob <bob@x>", 'Cc: "C, D" <cd@x>', "References: " + refs],
+        ["From: Me <me@example.org>", "To: Bob <bob@x>", "Cc: ann@x"], ["From: L <l@x>", "To: list@x", "Reply-To: list@x"],
+        ["From: L <l@x>", "To: dev@list", "Delivered-To: alias@example.org"],
+        ["From: L <l@x>", "To: dev@list", "Received: from a by b for <alias@example.org>; x"],
+        ["From: L <l@x>", "To: " + ", ".join("Person Number %d <person%d@example.net>" % (i, i) for i in range(9))],
+        ["From: L <l@x>", "To: me@example.org", "In-Reply-To: <only@x>"], ["From: a@x, b@x", "To: Team: g1@x, me@example.org;"]], 1):
+        m("reply/%d" % n, *lines, "Subject: RE: answer" if n == 2 else "Subject: answer", "Message-ID: <e%d@x>" % n, "", "text", "", "> quoted", "-- ", "sig")
+    m("show/11", "Subject: nobody", "Message-ID: <s11@x>", "", "")
+    for n, refs, irt in (("p", "", ""), ("q", "<p@t> <lost@t>", ""), ("r", "<p@t> <lost@t>", "<lost@t>"), ("s", "<q@t>", "<p@t>"),
+                         ("t", "<p@t> <q@t>", "foo <r@t> bar"), ("u", "<gone@t>", ""), ("v", "<gone@t> <u@t>", "")):
+        m("tree/" + n, "From: %s@t" % n, "Subject: tree", "Message-ID: <%s@t>" % n, *(["References: " + refs] if refs else []),
+          *(["In-Reply-To: " + irt] if irt else []), "", "in " + n)
 
 
 QUERIES = [
@@ -241,6 +277,10 @@ class Diff:
         if (r[0], a) == (o[0], b):
             self.same += 1
             return True
+        if r[:2] == (0, b"") and o[0] == 1 and b" has no part " in o[2]:
+            # notmuch says nothing about a part that does not exist (SHW-8).
+            self.expected += 1
+            return False
         name = " ".join(args)
         ours = b.decode("utf-8", "backslashreplace").splitlines()
         rule = self.allowed.get(name)
@@ -270,6 +310,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mail")
     p.add_argument("--words", nargs="*", default=[])
+    p.add_argument("--only", nargs="*", help="show, people or search; they can run at the same time")
     p.add_argument("-v", action="store_true")
     p.add_argument("--found", metavar="FILE", help="write new differences here, in the form of allowed.json")
     a = p.parse_args()
@@ -292,12 +333,14 @@ def main():
                 d.check(["search", "--output=messages", "--", q], unordered=True)
                 d.check(["search", "--format=json", "--", q], unordered=True)
         else:
-            synthetic(d)
+            parts = {"show": show, "people": people, "search": synthetic}
+            for name in a.only or parts:
+                parts[name](d)
         migrate(d)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print("%d same, %d allowed, %d different" % (d.same, d.expected, len(d.bad)))
-    if not a.mail:
+    if not a.mail and not a.only:
         for name in d.allowed.keys() - d.used:
             print("UNUSED rule: %s (%s)" % (name, d.allowed[name]["why"]))
     if a.found:
@@ -381,6 +424,40 @@ def synthetic(d):
     step(lambda x: os.unlink(find(x, "a1:")), ["search", "id:a2@x"])
     step(lambda x: shutil.rmtree(r(x, "ids")))
     step(lambda x: os.rename(find(x, "a2:"), r(x, "INBOX/cur/a2")))
+
+
+SHOW_IDS = ["id:s%d@x" % i for i in range(1, 12)] + ["id:mime@x", "id:p@t", "id:v@t"]
+
+
+REPLIES = ["id:s1@x", "id:s2@x", "id:s3@x", "id:s5@x", "id:s9@x", "id:s10@x", "id:s11@x", "id:mime@x", "id:t@t", "id:q@t"] + ["id:e%d@x" % i for i in range(1, 9)]
+
+
+def show(d):
+    for q in SHOW_IDS:
+        for o in (["--format=text"], ["--format=json"], ["--format=sexp"], ["--format=raw"], ["--format=mbox"], ["--format=json", "--include-html"],
+                  ["--format=text", "--body=false"], ["--part=0", "--format=json"], ["--part=1"], ["--part=2"], ["--part=3"], ["--part=4"],
+                  ["--part=1", "--format=json"], ["--part=3", "--format=json"], ["--part=3", "--format=text"], ["--format=json", "--format-version=2"]):
+            d.check(["show", *o, "--", q])
+    for args in (["--entire-thread=false", "--format=json", "id:q@t or id:t@t"], ["--entire-thread=true", "id:t@t"], ["subject:tree"], ["--format=json", "subject:tree"],
+                 ["--format=json", "--sort=oldest-first", "subject:tree"], ["--format=json", "--limit=1", "subject:tree"], ["--format=json", "--offset=1", "subject:tree"],
+                 ["--format=json", "--duplicate=1", "id:s1@x"], ["--duplicate=1", "id:s1@x"], ["--duplicate=9", "id:s1@x"], ["--format=raw", "subject:tree"],
+                 ["--part=1", "id:none"], ["--format=json", "id:none"], ["--format=text", "id:none"], ["--format=mbox", "--part=1", "id:s1@x"],
+                 ["--format=bogus", "id:s1@x"], ["--format-version=9", "id:s1@x"], []):
+        d.check(["show", *args])
+
+
+def people(d):
+    for o in ([], ["--output=recipients"], ["--output=sender", "--output=recipients"], ["--deduplicate=address", "--output=recipients"], ["--deduplicate=no"],
+              ["--output=address"], ["--format=json"], ["--format=sexp"], ["--format=text0"], ["--sort=oldest-first"], ["--output=count"],
+              ["--output=count", "--format=json"], ["--output=count", "--deduplicate=no"], ["--output=bogus"]):
+        for q in ("from:shown or from:doe or from:bob", "id:none"):
+            d.check(["address", *o, "--", q], unordered="count" in str(o) or "--deduplicate=address" in o)
+    d.check(["address"])
+    for q in REPLIES:
+        for o in ([], ["--reply-to=sender"], ["--format=headers-only"], ["--format=json"], ["--format=sexp"]):
+            d.check(["reply", *o, "--", q])
+    for args in ([], ["id:none"], ["--format=json", "id:none"], ["subject:tree"], ["--format=json", "subject:tree"], ["--format=bogus", "id:s1@x"]):
+        d.check(["reply", *args])
 
 
 def migrate(d):

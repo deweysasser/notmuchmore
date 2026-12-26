@@ -1,11 +1,14 @@
 //! Turns the bytes of a mail file into a [`Doc`] ready to store (§5).
 
+use crate::error::{IoContext, Result};
 use crate::header::{self, Fields};
 use crate::text::{self, Tokenizer};
 use mail_parser::{HeaderForm, MessageParser, MessageRef, PartKind};
 use regex::Regex;
 use std::borrow::Cow;
+use std::fmt;
 use std::io::Read;
+use std::path::Path;
 
 /// Limits on hostile input (IDX-5).
 const MAX_DEPTH: usize = 64;
@@ -65,7 +68,8 @@ pub struct Doc {
     pub encrypted: bool,
 }
 
-fn unzip(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
+/// Mail files may be gzipped.
+pub fn unzip(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
     if !raw.starts_with(&[0x1f, 0x8b]) {
         return Some(Cow::Borrowed(raw));
     }
@@ -126,7 +130,31 @@ fn as_utf8(value: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-fn decode_text(value: &[u8]) -> String {
+/// The start of a mail file, with at least all its headers.
+pub fn read_head(path: &Path) -> Result<Vec<u8>> {
+    let read = |limit: u64| -> Result<Vec<u8>> {
+        let mut head = Vec::new();
+        let file = std::fs::File::open(path).at(path)?;
+        file.take(limit).read_to_end(&mut head).at(path)?;
+        Ok(head)
+    };
+    // Most headers fit in the first step.
+    let first = 16 << 10;
+    let mut head = read(first)?;
+    if head.len() as u64 == first && !head.windows(2).any(|w| w == b"\n\n") {
+        head = read(header::MAX_HEADER_BYTES as u64)?;
+    }
+    if head.starts_with(&[0x1f, 0x8b]) {
+        let file = std::fs::read(path).at(path)?;
+        head = unzip(&file).unwrap_or_default().into_owned();
+    }
+    let start = after_mbox_line(&head);
+    head.drain(..start);
+    Ok(head)
+}
+
+/// A header value as text.
+pub fn decode_text(value: &[u8]) -> String {
     // Unfolding removes only the line break (RFC 5322); mail-parser would also
     // drop the blanks after it.
     let line: Vec<u8> = as_utf8(value)
@@ -143,32 +171,105 @@ fn decode_text(value: &[u8]) -> String {
         .to_owned()
 }
 
-/// Addresses as (name, address).
-fn addresses(value: &[u8]) -> Vec<(String, String)> {
-    let value = as_utf8(value);
-    let parsed = HeaderForm::Addresses.parse(&value);
+/// A person, or a named group of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    Mailbox(Mailbox),
+    Group(String, Vec<Mailbox>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Mailbox {
+    pub name: String,
+    pub address: String,
+}
+
+/// A name as it may stand in a header.
+fn quoted(name: &str) -> Cow<'_, str> {
+    if !name.contains(|c| "()<>[]:;@\\,.\"".contains(c)) {
+        return Cow::Borrowed(name);
+    }
+    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    Cow::Owned(format!("\"{escaped}\""))
+}
+
+impl fmt::Display for Mailbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.name.as_str(), self.address.as_str()) {
+            ("", a) => f.write_str(a),
+            (n, "") => f.write_str(n),
+            (n, a) => write!(f, "{} <{a}>", quoted(n)),
+        }
+    }
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Address::Mailbox(m) => m.fmt(f),
+            Address::Group(name, members) => {
+                let members: Vec<String> = members.iter().map(Mailbox::to_string).collect();
+                write!(f, "{}: {};", quoted(name), members.join(", "))
+            }
+        }
+    }
+}
+
+fn mailboxes<'m>(run: impl Iterator<Item = mail_parser::Mailbox<'m>>) -> Vec<Mailbox> {
     let owned = |s: Option<&str>| s.unwrap_or_default().trim().to_owned();
-    let mut out: Vec<(String, String)> = Vec::new();
-    for m in parsed
-        .value()
-        .as_address()
-        .into_iter()
-        .flat_map(|list| list.mailboxes())
-    {
+    let mut out: Vec<Mailbox> = Vec::new();
+    for m in run {
         let (mut name, address) = (owned(m.name()), owned(m.address()));
         // `Doe, Jane <j@x>` without quotes is one person, not two.
         if !name.is_empty() && !address.is_empty() {
             // Names have few commas. Without a limit, a list of thousands of
             // bare words would take quadratic time.
             for _ in 0..3 {
-                let part = out.pop_if(|(n, a)| n.is_empty() != a.is_empty() && !a.contains('@'));
-                let Some((n, a)) = part else { break };
-                name = format!("{n}{a}, {name}");
+                let part = out.pop_if(|m| {
+                    m.name.is_empty() != m.address.is_empty() && !m.address.contains('@')
+                });
+                let Some(m) = part else { break };
+                name = format!("{}{}, {name}", m.name, m.address);
             }
         }
-        out.push((name, address));
+        out.push(Mailbox { name, address });
     }
     out
+}
+
+/// The addresses in a header value.
+pub fn address_list(value: &[u8]) -> Vec<Address> {
+    let value = as_utf8(value);
+    let parsed = HeaderForm::Addresses.parse(&value);
+    let mut out = Vec::new();
+    for (name, run) in parsed
+        .value()
+        .as_address()
+        .into_iter()
+        .flat_map(|list| list.groups())
+    {
+        let members = mailboxes(run);
+        match name {
+            Some(name) => out.push(Address::Group(name.trim().to_owned(), members)),
+            None => out.extend(members.into_iter().map(Address::Mailbox)),
+        }
+    }
+    out
+}
+
+/// The addresses in every field with this name.
+pub fn address_header(fields: &Fields, name: &str) -> Vec<Address> {
+    fields.all(name).flat_map(address_list).collect()
+}
+
+/// Takes the people out of their groups.
+pub fn people(list: Vec<Address>) -> Vec<Mailbox> {
+    list.into_iter()
+        .flat_map(|a| match a {
+            Address::Mailbox(m) => vec![m],
+            Address::Group(_, members) => members,
+        })
+        .collect()
 }
 
 /// Sender name for display. Turns `Doe, Jane` around when the address agrees.
@@ -257,6 +358,25 @@ impl Walker<'_> {
     }
 }
 
+/// Every use of a message must parse it alike, so that part numbers agree.
+pub fn parser() -> MessageParser {
+    MessageParser::new()
+        .max_depth(MAX_DEPTH)
+        .max_parts(MAX_PARTS)
+        .max_header_size(header::MAX_HEADER_BYTES)
+}
+
+/// Where the message starts, after an mbox `From ` line if there is one.
+pub fn after_mbox_line(raw: &[u8]) -> usize {
+    match raw.starts_with(b"From ") {
+        true => raw
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(raw.len(), |n| n + 1),
+        false => 0,
+    }
+}
+
 /// Parses a file. `None` means it is not mail (IDX-1, IDX-2).
 pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc> {
     let raw = unzip(file)?;
@@ -305,18 +425,16 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
         },
     };
 
-    let senders = addresses(from);
+    let senders = people(address_list(from));
     w.doc.author = senders
         .first()
-        .map_or_else(|| w.doc.from.clone(), |(n, a)| author(n, a));
-    for (name, address) in &senders {
+        .map_or_else(|| w.doc.from.clone(), |m| author(&m.name, &m.address));
+    for Mailbox { name, address } in &senders {
         w.add(FROM, &format!("{name} {address}"));
     }
     for field in ["To", "Cc", "Bcc"] {
-        for value in fields.all(field) {
-            for (name, address) in addresses(value) {
-                w.add(TO, &format!("{name} {address}"));
-            }
+        for Mailbox { name, address } in people(address_header(&fields, field)) {
+            w.add(TO, &format!("{name} {address}"));
         }
     }
     let subject = w.doc.subject.clone();
@@ -329,11 +447,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
         }
     }
 
-    let parser = MessageParser::new()
-        .max_depth(MAX_DEPTH)
-        .max_parts(MAX_PARTS)
-        .max_header_size(header::MAX_HEADER_BYTES);
-    if let Some(message) = parser.parse(raw) {
+    if let Some(message) = parser().parse(raw) {
         w.message(message.root());
     }
     Some(w.doc)
