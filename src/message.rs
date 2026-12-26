@@ -239,9 +239,11 @@ fn mailboxes<'m>(run: impl Iterator<Item = mail_parser::Mailbox<'m>>) -> Vec<Mai
         }
         out.push(Mailbox { name, address });
     }
-    // Local mail comes from `root`, not from someone without an address.
+    // Local mail comes from `root`, not from someone without an address. A name
+    // can be decoded text with anything in it, so take only plain ones.
+    let odd = |c: char| c.is_whitespace() || c.is_control() || (is_special(c) && c != '.');
     for m in &mut out {
-        if m.address.is_empty() && !m.name.contains(char::is_whitespace) {
+        if m.address.is_empty() && !m.name.contains(odd) {
             std::mem::swap(&mut m.name, &mut m.address);
         }
     }

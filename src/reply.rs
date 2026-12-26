@@ -96,11 +96,23 @@ struct Headers {
 /// Whether this can stand in a header without turning into something else, such
 /// as two addresses. Only a quoted local part may hold special characters.
 fn is_one_address(address: &str) -> bool {
-    let rest = match address.strip_prefix('"').and_then(|a| a.rsplit_once('"')) {
-        Some((_, domain)) => domain,
+    let rest = match address.strip_prefix('"') {
         None => address,
+        Some(quoted) => {
+            let mut escaped = false;
+            let end = quoted.find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            match end.map(|n| &quoted[n + 1..]) {
+                Some(domain) if domain.len() > 1 && domain.starts_with('@') => domain,
+                _ => return false,
+            }
+        }
     };
-    !address.is_empty() && !rest.contains(|c: char| c.is_whitespace() || ",;<>\"".contains(c))
+    let odd = |c: char| c.is_whitespace() || c.is_control() || ",;<>\"\\".contains(c);
+    !address.contains(char::is_control) && !rest.is_empty() && !rest.contains(odd)
 }
 
 /// Whom to answer (RPL-1 to RPL-3), as To, Cc and Bcc.
@@ -468,6 +480,27 @@ mod tests {
             address: "a@x".into(),
         }]);
         assert!(!list.contains(',') && list.ends_with("?= <a@x>"), "{list}");
+    }
+
+    #[test]
+    fn one_address_is_one_address() {
+        for good in ["a@x", "root", "john.doe", "\"a, b\"@x", "\"a\\\"b\"@x"] {
+            assert!(is_one_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "a@x, b@y",
+            "\"a\"b,evil@bad,\"c\"",
+            "\"a\"",
+            "\"a\"@",
+            "a\tb@x",
+            "a;b",
+        ] {
+            assert!(!is_one_address(bad), "{bad}");
+        }
+        // The decoded name is: "a"b,evil@bad,"c"
+        let mail = "From: =?utf-8?q?=22a=22b=2Cevil=40bad=2C=22c=22?=\nTo: c@x\n\n";
+        assert!(!made(mail, true).contains("evil"), "{}", made(mail, true));
     }
 
     #[test]
