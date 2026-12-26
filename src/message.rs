@@ -184,9 +184,14 @@ pub struct Mailbox {
     pub address: String,
 }
 
+/// Characters with a meaning in address lists.
+pub fn is_special(c: char) -> bool {
+    "()<>[]:;@\\,.\"".contains(c)
+}
+
 /// A name as it may stand in a header.
 fn quoted(name: &str) -> Cow<'_, str> {
-    if !name.contains(|c| "()<>[]:;@\\,.\"".contains(c)) {
+    if !name.contains(is_special) {
         return Cow::Borrowed(name);
     }
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");

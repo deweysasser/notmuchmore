@@ -59,6 +59,7 @@ CREATE TABLE file(
     name BLOB NOT NULL, hash INTEGER NOT NULL, stamp INTEGER NOT NULL DEFAULT 0,
     UNIQUE(dir, name));
 CREATE INDEX file_msg ON file(msg);
+CREATE INDEX file_hash ON file(msg, hash);
 CREATE INDEX file_dir ON file(dir, msg);
 CREATE TABLE tagname(id INTEGER PRIMARY KEY, name BLOB UNIQUE NOT NULL);
 CREATE TABLE tag(tag INTEGER NOT NULL, msg INTEGER NOT NULL, PRIMARY KEY(tag, msg)) WITHOUT ROWID;
@@ -300,6 +301,29 @@ impl Store {
         Ok(out)
     }
 
+    /// Rebuilds the database without unused space. Others can go on reading.
+    /// With `backup`, first saves a copy in a new directory (CMD-5).
+    pub fn compact(&mut self, backup: Option<&Path>) -> Result<()> {
+        let _guard = self.lock.acquire()?;
+        if let Some(dir) = backup {
+            std::fs::DirBuilder::new().mode(0o700).create(dir).at(dir)?;
+            let file = dir.join(FILE_NAME);
+            let name = file
+                .to_str()
+                .ok_or_else(|| Error::msg("Error: the backup path must be valid UTF-8."))?;
+            self.conn.execute("VACUUM INTO ?", [name])?;
+            for path in [file.as_path(), dir] {
+                std::fs::File::open(path)
+                    .and_then(|f| f.sync_all())
+                    .at(path)?;
+            }
+        }
+        self.conn.execute_batch(
+            "INSERT INTO fts(fts) VALUES('optimize'); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        Ok(())
+    }
+
     /// (UUID, revision).
     pub fn revision(&self) -> Result<(String, i64)> {
         self.read(revision)
@@ -491,12 +515,12 @@ impl Tx<'_> {
             .optional()?;
         let duplicate = matches!(row, Some((_, false)));
         let id = self.link(row.map(|r| r.0), doc, duplicate)?;
-        let before = self.contents(id)?;
+        if duplicate && !self.has_contents(id, doc.hash)? {
+            self.set_stale(id)?;
+        }
         self.prepare_cached("INSERT INTO file(msg, dir, name, hash) VALUES(?, ?, ?, ?)")?
             .execute(params![id, dir, path.name, doc.hash])?;
-        if duplicate {
-            self.compare_contents(id, &before)?;
-        } else {
+        if !duplicate {
             self.prepare_cached(
                 "UPDATE message SET ghost = 0, legacy = ?, ts = ?, sender = ?, author = ?, subject = ? WHERE id = ?",
             )?
@@ -511,27 +535,32 @@ impl Tx<'_> {
         })
     }
 
-    /// What a message's text is made of: its different files, in order.
-    fn contents(&self, msg: MessageId) -> Result<Vec<i64>> {
-        let mut q = self.prepare_cached("SELECT hash FROM file WHERE msg = ? ORDER BY id")?;
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for hash in q.query_map([msg], |r| r.get(0))? {
-            let hash = hash?;
-            if seen.insert(hash) {
-                out.push(hash);
-            }
-        }
-        Ok(out)
+    /// Whether the message has a file with these contents.
+    fn has_contents(&self, msg: MessageId, hash: i64) -> Result<bool> {
+        Ok(self
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM file WHERE msg = ? AND hash = ?)")?
+            .query_row([msg, hash], |r| r.get(0))?)
     }
 
-    /// Marks a message whose contents changed. A mere rename does not count.
-    fn compare_contents(&self, msg: MessageId, before: &[i64]) -> Result<()> {
-        if self.contents(msg)? != before {
-            self.prepare_cached("UPDATE message SET stale = 1 WHERE id = ?")?
-                .execute([msg])?;
-        }
+    /// The contents of the first file, which supplies the cached headers.
+    fn first_contents(&self, msg: MessageId) -> Result<Option<i64>> {
+        Ok(self
+            .prepare_cached("SELECT hash FROM file WHERE msg = ? ORDER BY id LIMIT 1")?
+            .query_row([msg], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Notes that the text no longer matches the files.
+    fn set_stale(&self, msg: MessageId) -> Result<()> {
+        self.prepare_cached("UPDATE message SET stale = 1 WHERE id = ?")?
+            .execute([msg])?;
         Ok(())
+    }
+
+    pub fn is_stale(&self, msg: MessageId) -> Result<bool> {
+        Ok(self
+            .prepare_cached("SELECT stale FROM message WHERE id = ?")?
+            .query_row([msg], |r| r.get(0))?)
     }
 
     /// Remembers which file has this name.
@@ -548,25 +577,24 @@ impl Tx<'_> {
     /// files until it is known whether they moved.
     pub fn replace_file(&mut self, path: &FilePath, doc: Option<&Doc>) -> Result<bool> {
         let dir = self.dir(&path.dir)?;
-        let row: Option<(i64, i64, String)> = self
+        let row: Option<(i64, i64, i64, String)> = self
             .prepare_cached(
-                "SELECT file.id, msg, mid FROM file JOIN message ON message.id = msg WHERE dir = ? AND name = ?",
+                "SELECT file.id, msg, hash, mid FROM file JOIN message ON message.id = msg WHERE dir = ? AND name = ?",
             )?
             .query_row(params![dir, path.name], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?;
-        let Some((file, msg, mid)) = row else {
+        let Some((file, msg, hash, mid)) = row else {
             return Ok(false);
         };
-        let before = self.contents(msg)?;
         let same = doc.filter(|d| d.mid == mid);
         match same {
             Some(d) => self.execute("UPDATE file SET hash = ? WHERE id = ?", [d.hash, file])?,
             None => self.execute("DELETE FROM file WHERE id = ?", [file])?,
         };
-        self.compare_contents(msg, &before)?;
-        if self.contents(msg)? != before {
+        if same.is_none_or(|d| d.hash != hash) {
+            self.set_stale(msg)?;
             self.touch(msg)?;
         }
         Ok(same.is_some())
@@ -683,7 +711,7 @@ impl Tx<'_> {
     pub fn is_last_file(&self, path: &FilePath) -> Result<Option<bool>> {
         Ok(self
             .prepare_cached(
-                "SELECT (SELECT count(*) FROM file AS o WHERE o.msg = f.msg) = 1
+                "SELECT NOT EXISTS(SELECT 1 FROM file AS o WHERE o.msg = f.msg AND o.id <> f.id)
                  FROM file AS f JOIN dir ON dir.id = f.dir WHERE dir.path = ? AND f.name = ?",
             )?
             .query_row(params![path.dir, path.name], |r| r.get(0))
@@ -692,19 +720,21 @@ impl Tx<'_> {
 
     /// Removes a file, and its message if it was the last one (NEW-7).
     pub fn remove_file(&mut self, path: &FilePath) -> Result<Removed> {
-        let row: Option<(i64, i64)> = self
+        let row: Option<(i64, i64, i64)> = self
             .prepare_cached(
-                "SELECT file.id, msg FROM file JOIN dir ON dir.id = file.dir WHERE dir.path = ? AND name = ?",
+                "SELECT file.id, msg, hash FROM file JOIN dir ON dir.id = file.dir WHERE dir.path = ? AND name = ?",
             )?
-            .query_row(params![path.dir, path.name], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(params![path.dir, path.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let Some((file, msg)) = row else {
+        let Some((file, msg, hash)) = row else {
             return Ok(Removed::Unknown);
         };
-        let before = self.contents(msg)?;
+        let first = self.first_contents(msg)?;
         self.execute("DELETE FROM file WHERE id = ?", [file])?;
         if self.has_files(msg)? {
-            self.compare_contents(msg, &before)?;
+            if self.first_contents(msg)? != first || !self.has_contents(msg, hash)? {
+                self.set_stale(msg)?;
+            }
             self.touch(msg)?;
             return Ok(Removed::File(msg));
         }
@@ -728,23 +758,108 @@ impl Tx<'_> {
         ] {
             self.execute(sql, [msg])?;
         }
-        // Ghosts that only this message referred to have no purpose left.
-        let targets: Vec<i64> = {
-            let mut q = self.prepare_cached("SELECT target FROM ref WHERE msg = ?")?;
-            q.query_map([msg], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        self.execute("DELETE FROM ref WHERE msg = ?", [msg])?;
+        let targets = self.unlink(msg)?;
         self.execute(
             "UPDATE message SET ghost = 1, legacy = NULL, ts = 0, sender = '', author = '', subject = '',
              lastmod = 0, parent = NULL, stale = 0 WHERE id = ?",
             [msg],
         )?;
-        for id in targets.into_iter().chain([msg]) {
+        self.remove_ghosts(targets.into_iter().chain([msg]))
+    }
+
+    /// Forgets what a message refers to, and returns that.
+    fn unlink(&self, msg: MessageId) -> Result<Vec<i64>> {
+        let mut q = self.prepare_cached("DELETE FROM ref WHERE msg = ? RETURNING target")?;
+        Ok(q.query_map([msg], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Removes those of these ghosts that nothing refers to any more.
+    fn remove_ghosts(&self, ids: impl Iterator<Item = i64>) -> Result<()> {
+        for id in ids {
             self.execute(
                 "DELETE FROM message WHERE id = ?1 AND ghost = 1 AND NOT EXISTS(SELECT 1 FROM ref WHERE target = ?1)",
                 [id],
             )?;
+        }
+        Ok(())
+    }
+
+    /// Makes a message refer to exactly what its files do now, and splits its
+    /// thread if that no longer holds together (IDX-18).
+    pub fn relink(&mut self, msg: MessageId, docs: &[Doc]) -> Result<()> {
+        let mut want: Vec<&String> = Vec::new();
+        let mut seen = HashSet::new();
+        for mid in docs.iter().flat_map(|d| &d.refs) {
+            if seen.insert(mid) {
+                want.push(mid);
+            }
+        }
+        let (have, parent): (Vec<String>, Option<String>) = {
+            let mut q = self.prepare_cached(
+                "SELECT mid FROM ref JOIN message ON message.id = target WHERE msg = ? ORDER BY ord",
+            )?;
+            let have = q
+                .query_map([msg], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut q = self.prepare_cached(
+                "SELECT p.mid FROM message AS m JOIN message AS p ON p.id = m.parent WHERE m.id = ?",
+            )?;
+            (have, q.query_row([msg], |r| r.get(0)).optional()?)
+        };
+        let same_parent = parent.as_ref() == docs.first().and_then(|d| d.parent.as_ref());
+        if same_parent && have.iter().eq(want) {
+            return Ok(());
+        }
+        let old = self.unlink(msg)?;
+        for (n, doc) in docs.iter().enumerate() {
+            self.link(Some(msg), doc, n > 0)?;
+        }
+        self.remove_ghosts(old.into_iter())?;
+        self.split_thread(msg)
+    }
+
+    /// Gives each unconnected part of a message's thread its own number. The
+    /// largest keeps the old one.
+    fn split_thread(&mut self, msg: MessageId) -> Result<()> {
+        let thread: i64 =
+            self.query_row("SELECT thread FROM message WHERE id = ?", [msg], |r| {
+                r.get(0)
+            })?;
+        let mut near: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        {
+            let mut q = self.prepare_cached("SELECT id FROM message WHERE thread = ?")?;
+            for id in q.query_map([thread], |r| r.get(0))? {
+                near.insert(id?, Vec::new());
+            }
+            let mut q = self.prepare_cached(
+                "SELECT msg, target FROM ref JOIN message ON message.id = msg WHERE thread = ?",
+            )?;
+            for edge in q.query_map([thread], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (a, b) = edge?;
+                near.entry(a).or_default().push(b);
+                near.entry(b).or_default().push(a);
+            }
+        }
+        let mut parts: Vec<Vec<i64>> = Vec::new();
+        while let Some((id, next)) = near.pop_first() {
+            let mut part = vec![id];
+            let mut todo = next;
+            while let Some(id) = todo.pop() {
+                if let Some(next) = near.remove(&id) {
+                    part.push(id);
+                    todo.extend(next);
+                }
+            }
+            parts.push(part);
+        }
+        parts.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for part in parts.iter().skip(1) {
+            self.thread += 1;
+            for id in part {
+                self.prepare_cached("UPDATE message SET thread = ? WHERE id = ?")?
+                    .execute([self.thread, *id])?;
+            }
         }
         Ok(())
     }
@@ -810,6 +925,14 @@ impl Tx<'_> {
             self.prepare_cached("INSERT OR IGNORE INTO property VALUES(?, ?, ?)")?
                 .execute(params![msg, k, v])?;
         }
+        self.touch(msg)
+    }
+
+    /// Removes the properties that describe how a message was indexed, and
+    /// counts it as changed (IDX-18).
+    pub fn reset_index_properties(&mut self, msg: MessageId) -> Result<()> {
+        self.prepare_cached("DELETE FROM property WHERE msg = ? AND key GLOB 'index.*'")?
+            .execute([msg])?;
         self.touch(msg)
     }
 

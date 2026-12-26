@@ -29,11 +29,17 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Msg(m) => f.write_str(m),
-            Error::Io(path, e) => write!(f, "{}: {e}", path.display()),
+            // Names and IDs in it come from mail.
+            Error::Msg(m) => f.write_str(&harmless(m)),
+            Error::Io(path, e) => write!(f, "{}: {e}", harmless(&path.display().to_string())),
             Error::Sql(e) => write!(f, "database error: {e}"),
         }
     }
+}
+
+/// Takes out what could control a terminal, but keeps the lines.
+pub fn harmless(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && c != '\n', "?")
 }
 
 impl std::error::Error for Error {}

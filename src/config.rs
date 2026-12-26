@@ -2,8 +2,9 @@
 
 use crate::error::{Error, Result};
 use crate::message::IndexConfig;
+use crate::store::Tag;
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -260,6 +261,28 @@ impl Config {
         })
     }
 
+    /// Like [`Config::load`], but starts a new file if there is none.
+    pub fn load_or_new(option: Option<&OsStr>, env: Env) -> Result<Self> {
+        let path = match option {
+            Some(p) => PathBuf::from(p),
+            None => find_file(&env).or_else(|_| Ok::<_, Error>(env.home()?.join(dotfile(&env))))?,
+        };
+        if path.exists() {
+            return Self::load(Some(path.as_os_str()), env);
+        }
+        Ok(Config {
+            file: Some(KeyFile::parse(TEMPLATE, &path)?),
+            path: Some(path),
+            database: BTreeMap::new(),
+            env,
+        })
+    }
+
+    /// Whether there is a config file to load.
+    pub fn is_configured(env: &Env) -> bool {
+        find_file(env).is_ok_and(|p| p.exists())
+    }
+
     fn file_value(&self, key: &str) -> Option<&str> {
         self.file
             .as_ref()?
@@ -320,6 +343,12 @@ impl Config {
                 "Error: {key} must be true or false, not '{v}'."
             ))),
         }
+    }
+
+    /// The tags that new messages get.
+    pub fn new_tags(&self) -> BTreeSet<Tag> {
+        let tags = self.list("new.tags").into_iter();
+        tags.map(String::into_bytes).collect()
     }
 
     pub fn autocommit(&self) -> Result<u64> {
@@ -445,11 +474,18 @@ impl Config {
 
     /// Sets a key in the file, or removes it if `values` is empty, and saves.
     pub fn set(&mut self, key: &str, values: &[String]) -> Result<()> {
-        Self::check_key(key)?;
+        self.set_all(&[(key, values.to_vec())])
+    }
+
+    /// Like [`Config::set`] for several keys, saved in one step.
+    pub fn set_all(&mut self, settings: &[(&str, Vec<String>)]) -> Result<()> {
         let (Some(file), Some(path)) = (&mut self.file, &self.path) else {
             return Err(Error::msg("Error: no config file to change."));
         };
-        file.set(key, Self::encode(values).as_deref())?;
+        for (key, values) in settings {
+            Self::check_key(key)?;
+            file.set(key, Self::encode(values).as_deref())?;
+        }
         let mut text = file.lines.join("\n");
         text.push('\n');
         write_atomically(path, text.as_bytes())
@@ -543,6 +579,39 @@ fn profile(env: &Env) -> OsString {
         .to_owned()
 }
 
+fn dotfile(env: &Env) -> OsString {
+    let mut name = OsString::from(".notmuch-config");
+    if let Some(p) = env.get("NOTMUCH_PROFILE") {
+        name.push(".");
+        name.push(p);
+    }
+    name
+}
+
+/// What `setup` fills in.
+const TEMPLATE: &str = "\
+# Configuration of notmuch and notmuchmore. Lists are separated by ';'.
+
+[database]
+# The top-level directory of the mail. Relative paths start at $HOME.
+
+[user]
+# name, primary_email, and other_email (a list): used when writing replies.
+
+[new]
+# tags: a list of tags for new messages.
+# ignore: a list of file and directory names, or /regexes/, to skip.
+
+[search]
+# exclude_tags: a list of tags whose messages searches leave out, unless the
+# search names the tag.
+
+[maildir]
+# synchronize_flags: whether tags and the flags in maildir file names follow
+# each other (draft, flagged, passed, replied, unread).
+synchronize_flags=true
+";
+
 fn find_file(env: &Env) -> Result<PathBuf> {
     if let Some(p) = env.path("NOTMUCH_CONFIG") {
         return Ok(p);
@@ -551,14 +620,9 @@ fn find_file(env: &Env) -> Result<PathBuf> {
     let xdg = env
         .path("XDG_CONFIG_HOME")
         .unwrap_or_else(|| home.join(".config"));
-    let mut dotfile = OsString::from(".notmuch-config");
-    if let Some(p) = env.get("NOTMUCH_PROFILE") {
-        dotfile.push(".");
-        dotfile.push(p);
-    }
     [
         xdg.join("notmuch").join(profile(env)).join("config"),
-        home.join(dotfile),
+        home.join(dotfile(env)),
     ]
     .into_iter()
     .find(|p| p.is_file())

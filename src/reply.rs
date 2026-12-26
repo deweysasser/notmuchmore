@@ -3,7 +3,7 @@
 use crate::emit::{self, Format, Value};
 use crate::error::Result;
 use crate::header::{self, Fields};
-use crate::message::{Mailbox, address_header, people};
+use crate::message::{self, Mailbox, address_header, people};
 use crate::render::{Leaf, Mail, one_line, text_header};
 use crate::search::{Search, Window};
 use crate::show::{Item, Shower};
@@ -163,12 +163,18 @@ fn base64(data: &[u8]) -> String {
 
 /// Encodes text for a header (RFC 2047), but only the words that need it.
 fn encoded(text: &str) -> String {
-    if text.is_ascii() {
-        return text.to_owned();
-    }
+    encoded_if(text, |w| !w.is_ascii())
+}
+
+/// Encodes from the first to the last word that `needs` it.
+fn encoded_if(text: &str, needs: impl Fn(&str) -> bool) -> String {
     let words: Vec<&str> = text.split(' ').collect();
-    let first = words.iter().position(|w| !w.is_ascii()).unwrap_or(0);
-    let last = words.iter().rposition(|w| !w.is_ascii()).unwrap_or(0);
+    let (Some(first), Some(last)) = (
+        words.iter().position(|w| needs(w)),
+        words.iter().rposition(|w| needs(w)),
+    ) else {
+        return text.to_owned();
+    };
     let mut out: Vec<String> = words[..first].iter().map(|w| (*w).to_owned()).collect();
     // An encoded word has at most 75 characters, and whole characters only.
     let mut chunk = String::new();
@@ -190,7 +196,11 @@ fn encoded(text: &str) -> String {
 fn encoded_list(list: &[Mailbox]) -> String {
     let one = |m: &Mailbox| match m.name.is_ascii() {
         true => m.to_string(),
-        false => format!("{} <{}>", encoded(&m.name), m.address),
+        // A comma left as it is would start another recipient.
+        false => {
+            let needs = |w: &str| !w.is_ascii() || w.contains(message::is_special);
+            format!("{} <{}>", encoded_if(&m.name, needs), m.address)
+        }
     };
     one_line(&list.iter().map(one).collect::<Vec<_>>().join(", "))
 }
@@ -401,6 +411,15 @@ mod tests {
         let mail = Mail::new(mail.as_bytes()).unwrap();
         let text = headers(&mail, "id@x\nBcc: evil@x", &user(), true).text(true) + &body(&mail);
         assert!(!text.lines().any(|l| l.starts_with("Bcc")), "{text}");
+    }
+
+    #[test]
+    fn a_name_cannot_add_recipients() {
+        let list = encoded_list(&[Mailbox {
+            name: "evil@x, Zoë".into(),
+            address: "a@x".into(),
+        }]);
+        assert!(!list.contains(',') && list.ends_with("?= <a@x>"), "{list}");
     }
 
     #[test]

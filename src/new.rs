@@ -4,7 +4,7 @@
 //! are written in scan order, so results do not depend on timing.
 
 use crate::config::Config;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, harmless};
 use crate::message::{self, Doc, IndexConfig};
 use crate::scan::Seen;
 use crate::store::{Added, MessageId, Removed, Store, Tag, Tx, files_of, next_stale, tags_of};
@@ -53,7 +53,7 @@ pub struct Report {
     pub interrupted: bool,
 }
 
-enum Parsed {
+pub(crate) enum Parsed {
     Doc(Box<Doc>),
     NotMail,
     /// Gone since the scan, probably renamed (TXN-13).
@@ -61,7 +61,7 @@ enum Parsed {
     Failed(String),
 }
 
-fn read(path: &Path, cfg: &IndexConfig, tok: &mut Tokenizer) -> Parsed {
+pub(crate) fn read(path: &Path, cfg: &IndexConfig, tok: &mut Tokenizer) -> Parsed {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Parsed::Vanished,
@@ -155,6 +155,9 @@ struct Job<'a> {
     index: IndexConfig,
     new_tags: BTreeSet<Tag>,
     sync_flags: bool,
+    /// Messages with a file more or less, whose tags have to follow. Done once
+    /// for each batch, as a message can have thousands of files.
+    resync: BTreeSet<MessageId>,
     autocommit: u64,
     options: &'a NewOptions,
     report: Report,
@@ -193,11 +196,8 @@ pub fn run(
     let mut job = Job {
         root: paths.mail_root,
         index: config.index_config()?,
-        new_tags: config
-            .list("new.tags")
-            .into_iter()
-            .map(String::into_bytes)
-            .collect(),
+        new_tags: config.new_tags(),
+        resync: BTreeSet::new(),
         sync_flags: config.boolean("maildir.synchronize_flags")?,
         autocommit: config.autocommit()?,
         options,
@@ -350,7 +350,7 @@ impl Job<'_> {
                         checked = Instant::now();
                     }
                 }
-                Ok(())
+                self.sync_tags(tx)
             })?;
         }
         Ok(())
@@ -366,7 +366,10 @@ impl Job<'_> {
         let doc = match parsed {
             Parsed::Doc(doc) => doc,
             Parsed::NotMail => {
-                eprintln!("Note: Ignoring non-mail file: {}", path.display());
+                eprintln!(
+                    "Note: Ignoring non-mail file: {}",
+                    harmless(&path.display().to_string())
+                );
                 if seen.known {
                     tx.replace_file(file, None)?;
                 }
@@ -377,7 +380,7 @@ impl Job<'_> {
                 return Ok(());
             }
             Parsed::Failed(why) => {
-                eprintln!("Warning: {}: {why}", path.display());
+                eprintln!("Warning: {}: {why}", harmless(&path.display().to_string()));
                 self.report.errors += 1;
                 self.failed = true;
                 self.unfinished.insert(file.dir.clone());
@@ -403,7 +406,7 @@ impl Job<'_> {
                 let mut tags = tags_of(tx, msg)?;
                 add_content_tags(&doc, &mut tags);
                 tx.set_tags(msg, &tags)?;
-                self.sync_tags(tx, msg)?;
+                self.resync.insert(msg);
             }
         }
         if seen.stamp != 0 {
@@ -412,38 +415,14 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn sync_tags(&self, tx: &mut Tx, msg: MessageId) -> Result<()> {
-        if self.sync_flags {
+    fn sync_tags(&mut self, tx: &mut Tx) -> Result<()> {
+        let changed = std::mem::take(&mut self.resync);
+        for msg in changed.into_iter().filter(|_| self.sync_flags) {
             let mut tags = tags_of(tx, msg)?;
             maildir::apply_flags(&files_of(tx, msg)?, false, &BTreeSet::new(), &mut tags);
             tx.set_tags(msg, &tags)?;
         }
         Ok(())
-    }
-
-    /// Indexes a message again from its files.
-    fn rebuild(&self, tx: &mut Tx, msg: MessageId, tok: &mut Tokenizer) -> Result<()> {
-        let mid: String =
-            tx.query_row("SELECT mid FROM message WHERE id = ?", [msg], |r| r.get(0))?;
-        let mut docs: Vec<Doc> = Vec::new();
-        let mut hashes = HashSet::new();
-        let mut size = 0;
-        for f in files_of(tx, msg)? {
-            match read(&f.under(&self.root), &self.index, tok) {
-                // Another message under this name is for the next scan to sort out.
-                Parsed::Doc(d) if d.mid == mid && hashes.insert(d.hash) => {
-                    size += d.columns.iter().map(String::len).sum::<usize>();
-                    docs.push(*d);
-                    if size > MAX_REBUILD {
-                        break;
-                    }
-                }
-                // Keep the old text, and try again next time.
-                Parsed::Failed(_) => return Ok(()),
-                _ => {}
-            }
-        }
-        tx.replace_text(msg, &docs)
     }
 
     /// Removes what is gone. Returns whether nothing had to be put off.
@@ -472,7 +451,7 @@ impl Job<'_> {
                         Removed::Message => self.report.removed += 1,
                         Removed::File(msg) => {
                             self.report.renamed += 1;
-                            self.sync_tags(tx, msg)?;
+                            self.resync.insert(msg);
                         }
                         Removed::Unknown => {}
                     }
@@ -487,7 +466,7 @@ impl Job<'_> {
                         checked = Instant::now();
                     }
                 }
-                Ok(())
+                self.sync_tags(tx)
             })?;
         }
         Ok(settled)
@@ -510,7 +489,7 @@ impl Job<'_> {
                 while let Some(msg) = next_stale(tx, last)? {
                     last = msg;
                     if tx.has_files(msg)? {
-                        self.rebuild(tx, msg, &mut tok)?;
+                        rebuild(tx, &self.root, &self.index, msg, &mut tok)?;
                     } else if doubt {
                         settled = false;
                     } else {
@@ -531,7 +510,58 @@ impl Job<'_> {
     }
 }
 
-fn add_content_tags(doc: &Doc, tags: &mut BTreeSet<Tag>) {
+/// The files of one message.
+pub(crate) enum Copies {
+    /// Those that differ, in order.
+    Read(Vec<Doc>),
+    /// One of them could not be read, so the message may have more text.
+    Unreadable,
+}
+
+pub(crate) fn copies(
+    tx: &Tx,
+    root: &Path,
+    index: &IndexConfig,
+    msg: MessageId,
+    tok: &mut Tokenizer,
+) -> Result<Copies> {
+    let mid: String = tx.query_row("SELECT mid FROM message WHERE id = ?", [msg], |r| r.get(0))?;
+    let mut docs: Vec<Doc> = Vec::new();
+    let mut hashes = HashSet::new();
+    let mut size = 0;
+    for f in files_of(tx, msg)? {
+        match read(&f.under(root), index, tok) {
+            // Another message under this name is for the next scan to sort out.
+            Parsed::Doc(d) if d.mid == mid && hashes.insert(d.hash) => {
+                size += d.columns.iter().map(String::len).sum::<usize>();
+                docs.push(*d);
+                if size > MAX_REBUILD {
+                    break;
+                }
+            }
+            Parsed::Failed(_) => return Ok(Copies::Unreadable),
+            _ => {}
+        }
+    }
+    Ok(Copies::Read(docs))
+}
+
+/// Indexes a message again from its files. If one cannot be read, keeps the
+/// old text and leaves the message stale, to try again next time.
+pub(crate) fn rebuild(
+    tx: &mut Tx,
+    root: &Path,
+    index: &IndexConfig,
+    msg: MessageId,
+    tok: &mut Tokenizer,
+) -> Result<()> {
+    match copies(tx, root, index, msg, tok)? {
+        Copies::Read(docs) => tx.replace_text(msg, &docs),
+        Copies::Unreadable => Ok(()),
+    }
+}
+
+pub(crate) fn add_content_tags(doc: &Doc, tags: &mut BTreeSet<Tag>) {
     for (on, tag) in [
         (doc.attachment, "attachment"),
         (doc.signed, "signed"),
@@ -745,6 +775,7 @@ mod tests {
         found.removed.push(crate::store::tests::file("in/new", "1"));
         let options = NewOptions::default();
         let mut job = Job {
+            resync: BTreeSet::new(),
             root,
             index: IndexConfig::default(),
             new_tags: BTreeSet::new(),
@@ -1198,6 +1229,7 @@ mod tests {
             .push(crate::store::tests::file("in/cur", "1:2,"));
         let options = NewOptions::default();
         let mut job = Job {
+            resync: BTreeSet::new(),
             root,
             index: IndexConfig::default(),
             new_tags: BTreeSet::new(),

@@ -5,11 +5,15 @@ use notmuchmore::config::{Config, Env, write_atomically};
 use notmuchmore::dump::{self, Include, RestoreOptions};
 use notmuchmore::emit::{Format, ListWriter};
 use notmuchmore::error::{Error, Result};
+use notmuchmore::hooks;
+use notmuchmore::insert::{self, InsertOptions};
 use notmuchmore::new::{self, NewOptions, Report};
 use notmuchmore::query::{self, Node, Scope};
+use notmuchmore::reindex;
 use notmuchmore::render::Body;
 use notmuchmore::reply;
 use notmuchmore::search::{Exclude, Search, Window, thread_name};
+use notmuchmore::setup;
 use notmuchmore::sexp;
 use notmuchmore::show::{self, Shower};
 use notmuchmore::store::{self, FilePath, Store};
@@ -25,7 +29,9 @@ const USAGE: &str = "\
 Usage: notmuchmore [--config=FILE] [--uuid=ID] <command> [options] [--] [terms]
 
 Commands:
+  setup      Ask for the settings of a first run
   new        Find and index new, moved and deleted mail
+  insert     Deliver one message from standard input
   search     List threads, messages, files or tags that match
   show       Show messages, or parts of them
   address    List senders or recipients
@@ -34,9 +40,13 @@ Commands:
   tag        Add and remove tags
   dump       Write tags, properties and settings as text
   restore    Read what dump wrote (notmuch's dumps too)
+  reindex    Read matching messages again
+  compact    Make the database as small as possible
   config     Show or change settings
 
-Most of notmuch's options work. See docs/ for what is not there yet.";
+Other names run the program notmuch-<command>, if there is one.
+
+The options are those of notmuch.";
 
 /// Options of one command: `takes` lists those with a value.
 struct Options {
@@ -150,6 +160,27 @@ struct Context {
 }
 
 impl Context {
+    /// Reads a command's options, and the global ones, which may also come
+    /// after the command (CLI-2).
+    fn options(&mut self, args: &[OsString], takes: &[&str], flags: &[&str]) -> Result<Options> {
+        let takes = [takes, &["uuid"]].concat();
+        let flags = [flags, &["help", "version"]].concat();
+        let o = Options::parse(args, &takes, &flags)?;
+        if o.flag("help", false) || o.flag("version", false) {
+            println!(
+                "{}",
+                if o.flag("help", false) {
+                    USAGE.into()
+                } else {
+                    version()
+                }
+            );
+            std::process::exit(0);
+        }
+        self.uuid = o.text("uuid").or(self.uuid.take());
+        Ok(o)
+    }
+
     fn index_dir(&self) -> Result<PathBuf> {
         Ok(self.config.paths()?.index_dir)
     }
@@ -210,22 +241,72 @@ impl Context {
     }
 }
 
+/// The version of notmuch that we follow.
+const NOTMUCH: &str = "0.38.3";
+
+/// Programs that run `notmuch --version` look for a version of notmuch.
+fn version() -> String {
+    let ours = concat!("notmuchmore ", env!("CARGO_PKG_VERSION"));
+    let name = std::env::args_os().next().unwrap_or_default();
+    match Path::new(&name).file_name() {
+        Some(n) if n == "notmuch" => format!("notmuch {NOTMUCH} ({ours})"),
+        _ => ours.to_owned(),
+    }
+}
+
+/// Runs `notmuch-<command>` from `$PATH` in our place (CLI-6). Returns only if
+/// there is none.
+fn run_external(command: &OsStr, args: &[OsString], config: Option<&OsStr>) -> Error {
+    use std::os::unix::process::CommandExt;
+    let unknown = Error::msg(format!(
+        "Error: Unknown command '{}' (see \"notmuchmore help\")",
+        command.to_string_lossy()
+    ));
+    // With a slash it would be a path, not a name to look up.
+    if command.as_bytes().contains(&b'/') {
+        return unknown;
+    }
+    let mut name = OsString::from("notmuch-");
+    name.push(command);
+    let mut external = std::process::Command::new(&name);
+    external.args(args);
+    if let Some(c) = config {
+        external.env("NOTMUCH_CONFIG", c);
+    }
+    match external.exec() {
+        e if e.kind() == io::ErrorKind::NotFound => unknown,
+        e => Error::Io(name.into(), e),
+    }
+}
+
+/// The exit code that asks a mail server to try again later.
+const TRY_LATER: u8 = 75;
+
 pub fn run(args: &[OsString]) -> Result<u8> {
     let global = Options::parse(args, &["config", "uuid"], &["help", "version"])?;
     if global.flag("version", false) {
-        println!("notmuchmore {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version());
         return Ok(0);
     }
-    let Some((command, args)) = global.rest.split_first() else {
+    let option = global.get("config");
+    if global.flag("help", false) || global.rest.first().is_some_and(|c| c == "help") {
         println!("{USAGE}");
-        return Ok(u8::from(!global.flag("help", false)));
+        return Ok(0);
+    }
+    let configured = option.is_some() || Config::is_configured(&Env::current());
+    let (name, args) = match global.rest.split_first() {
+        Some((command, args)) => (command.as_os_str(), args),
+        None if configured => (OsStr::new("status"), args),
+        None => (OsStr::new("setup"), &[][..]),
     };
-    if global.flag("help", false) || command == "help" {
-        println!("{USAGE}");
-        return Ok(0);
+    if name == "setup" {
+        return cmd_setup(option, args);
     }
-    let command = command.to_string_lossy();
-    let run: fn(&mut Context, &[OsString]) -> Result<u8> = match command.as_ref() {
+    let run: fn(&mut Context, &[OsString]) -> Result<u8> = match name.to_str().unwrap_or_default() {
+        "status" if global.rest.is_empty() => cmd_status,
+        "insert" => cmd_insert,
+        "reindex" => cmd_reindex,
+        "compact" => cmd_compact,
         "new" => cmd_new,
         "search" => cmd_search,
         "show" => cmd_show,
@@ -236,13 +317,8 @@ pub fn run(args: &[OsString]) -> Result<u8> {
         "dump" => cmd_dump,
         "restore" => cmd_restore,
         "config" => cmd_config,
-        _ => {
-            return Err(Error::msg(format!(
-                "Error: Unknown command '{command}' (see \"notmuchmore help\")"
-            )));
-        }
+        _ => return Err(run_external(name, args, option)),
     };
-    let option = global.get("config");
     let mut ctx = Context {
         config: Config::load(option, Env::current())?,
         config_path: option.filter(|p| !p.is_empty()).map(PathBuf::from),
@@ -334,8 +410,133 @@ const EXCLUDE: &[(&str, Exclude)] = &[
     ("flag", Exclude::Flag),
 ];
 
+fn cmd_setup(option: Option<&OsStr>, args: &[OsString]) -> Result<u8> {
+    if !args.is_empty() {
+        return Err(Error::msg("Error: 'setup' takes no arguments."));
+    }
+    let mut config = Config::load_or_new(option, Env::current())?;
+    setup::run(&mut config, &mut io::stdin().lock(), &mut io::stdout())?;
+    println!("\nThe settings are saved. Next, run 'notmuchmore new' to index your mail.");
+    Ok(0)
+}
+
+/// What to say when there is no command (CLI-7).
+fn cmd_status(ctx: &mut Context, _: &[OsString]) -> Result<u8> {
+    if !Store::exists(&ctx.index_dir()?) {
+        println!(
+            "There is no database yet. Run 'notmuchmore new' to index your mail.\n\
+             For a large archive this can take a few minutes."
+        );
+        return Ok(0);
+    }
+    let store = ctx.open()?;
+    let (messages, files): (i64, i64) = store.read(|c| {
+        Ok(c.query_row(
+            "SELECT (SELECT count(*) FROM message WHERE ghost = 0), (SELECT count(*) FROM file)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    })?;
+    println!(
+        "The database in {} has {messages} messages in {files} files.\n\
+         Run 'notmuchmore help' for a list of commands.",
+        ctx.index_dir()?.display()
+    );
+    Ok(0)
+}
+
+fn cmd_insert(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    // Options stop at the first tag, which can start with `-`.
+    let o = ctx.options(
+        args,
+        &["folder", "decrypt"],
+        &["create-folder", "keep", "hooks", "world-readable"],
+    )?;
+    let mut options = InsertOptions {
+        folder: o.get("folder").unwrap_or_default().as_bytes().to_vec(),
+        create_folder: o.flag("create-folder", false),
+        keep: o.flag("keep", false),
+        world_readable: o.flag("world-readable", false),
+        ops: Vec::new(),
+    };
+    for word in o.rest.iter().filter(|w| *w != "--") {
+        let op = TagOp::parse(word.as_bytes())?.ok_or_else(|| {
+            Error::msg(format!(
+                "Error: 'insert' takes only tags, not '{}'.",
+                word.to_string_lossy()
+            ))
+        })?;
+        options.ops.push(op);
+    }
+    let mut deliver = || -> Result<()> {
+        let mut store = ctx.open()?;
+        let mut mail = Vec::new();
+        io::stdin()
+            .read_to_end(&mut mail)
+            .map_err(|e| Error::Io("standard input".into(), e))?;
+        insert::run(&mut store, &ctx.config, &mail, &options)
+    };
+    match deliver() {
+        Ok(()) => {}
+        // The message itself is not to blame, so another try may work.
+        Err(e @ (Error::Io(..) | Error::Sql(_))) => {
+            eprintln!("{e}");
+            return Ok(TRY_LATER);
+        }
+        Err(e) => return Err(e),
+    }
+    if o.flag("hooks", true) {
+        // The message has arrived, whatever the hook thinks of it.
+        let dir = ctx.config.paths()?.hook_dir;
+        if let Err(e) = hooks::run(&dir, "post-insert", ctx.config_path.as_deref()) {
+            eprintln!("{e}");
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_reindex(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    let o = ctx.options(args, &["decrypt", "query"], &[])?;
+    ctx.sexp = is_sexp(&o)?;
+    need_terms(&o, "reindex")?;
+    let mut store = ctx.open()?;
+    let node = ctx.parse(&o.query()?)?;
+    let ids: Vec<_> = store.read(|c| node.matches(c))?.iter().collect();
+    let paths = ctx.config.paths()?;
+    let index = ctx.config.index_config()?;
+    let skipped = reindex::run(&mut store, &paths.mail_root, &index, &ids)?;
+    if !skipped.is_empty() {
+        eprintln!(
+            "Warning: {} messages stay as they were, because their files are missing or cannot be read. Run 'notmuchmore new'.",
+            skipped.len()
+        );
+    }
+    Ok(u8::from(!skipped.is_empty()))
+}
+
+fn cmd_compact(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
+    let o = ctx.options(args, &["backup"], &["quiet"])?;
+    if !o.rest.is_empty() {
+        return Err(Error::msg("Error: 'compact' takes no arguments."));
+    }
+    let mut store = ctx.open()?;
+    let quiet = o.flag("quiet", false);
+    if !quiet {
+        println!("Compacting database...");
+    }
+    let backup = o.get("backup").map(Path::new);
+    store.compact(backup)?;
+    if !quiet {
+        if let Some(dir) = backup {
+            println!("A copy of the old database is in {}.", dir.display());
+        }
+        println!("Done.");
+    }
+    Ok(0)
+}
+
 fn cmd_new(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
-    let o = Options::parse(
+    let o = ctx.options(
         args,
         &["decrypt"],
         &[
@@ -495,7 +696,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         "duplicate",
         "query",
     ];
-    let o = Options::parse(args, &takes, &[])?;
+    let o = ctx.options(args, &takes, &[])?;
     ctx.sexp = is_sexp(&o)?;
     need_terms(&o, "search")?;
     let style = o.choice("format", STYLES, Style::Text)?;
@@ -622,7 +823,7 @@ fn cmd_show(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         "query",
     ];
     let flags = ["entire-thread", "exclude", "body", "include-html", "verify"];
-    let o = Options::parse(args, &takes, &flags)?;
+    let o = ctx.options(args, &takes, &flags)?;
     ctx.sexp = is_sexp(&o)?;
     need_terms(&o, "show")?;
     let version = match format_version(&o)? {
@@ -719,7 +920,7 @@ fn cmd_address(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         "deduplicate",
         "query",
     ];
-    let o = Options::parse(args, &takes, &[])?;
+    let o = ctx.options(args, &takes, &[])?;
     ctx.sexp = is_sexp(&o)?;
     need_terms(&o, "address")?;
     let style = o.choice("format", STYLES, Style::Text)?;
@@ -789,7 +990,7 @@ fn cmd_reply(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
         "duplicate",
         "query",
     ];
-    let o = Options::parse(args, &takes, &[])?;
+    let o = ctx.options(args, &takes, &[])?;
     ctx.sexp = is_sexp(&o)?;
     need_terms(&o, "reply")?;
     let styles = [
@@ -842,7 +1043,7 @@ fn cmd_reply(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_count(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
-    let o = Options::parse(
+    let o = ctx.options(
         args,
         &["output", "exclude", "input", "query"],
         &["batch", "lastmod"],
@@ -925,7 +1126,7 @@ fn cmd_tag(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     } else {
         n
     };
-    let o = Options::parse(&args[..n], &["input", "query"], &["batch", "remove-all"])?;
+    let o = ctx.options(&args[..n], &["input", "query"], &["batch", "remove-all"])?;
     ctx.sexp = is_sexp(&o)?;
     let clear = o.flag("remove-all", false);
     let mut words = args[n..].iter().peekable();
@@ -997,7 +1198,7 @@ const DUMP_FORMATS: [(&str, Option<dump::Format>); 3] = [
 ];
 
 fn cmd_dump(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
-    let o = Options::parse(args, &["format", "include", "output", "query"], &["gzip"])?;
+    let o = ctx.options(args, &["format", "include", "output", "query"], &["gzip"])?;
     ctx.sexp = is_sexp(&o)?;
     let format = o
         .choice("format", &DUMP_FORMATS[..2], DUMP_FORMATS[0].1)?
@@ -1031,7 +1232,7 @@ fn cmd_dump(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_restore(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
-    let o = Options::parse(args, &["format", "include", "input"], &["accumulate"])?;
+    let o = ctx.options(args, &["format", "include", "input"], &["accumulate"])?;
     if !o.rest.is_empty() {
         return Err(Error::msg(
             "Error: 'restore' takes no arguments. Use --input=FILE.",

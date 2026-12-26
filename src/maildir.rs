@@ -1,6 +1,6 @@
 //! Maildir flags and the tags that mirror them (§9).
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, harmless};
 use crate::store::{FilePath, MessageId, Tag, Tx, files_of};
 use std::collections::BTreeSet;
 use std::io;
@@ -70,7 +70,7 @@ pub fn apply_flags(
 }
 
 /// The path a file should have for these tags, or `None` to leave it alone.
-fn wanted_path(file: &FilePath, tags: &BTreeSet<Tag>) -> Option<FilePath> {
+pub(crate) fn wanted_path(file: &FilePath, tags: &BTreeSet<Tag>) -> Option<FilePath> {
     let new = is_new(&file.dir)?;
     let (base, old) = split(&file.name).unwrap_or((&file.name, b""));
     if !old.is_sorted_by(|a, b| a < b) {
@@ -104,7 +104,7 @@ fn wanted_path(file: &FilePath, tags: &BTreeSet<Tag>) -> Option<FilePath> {
 }
 
 /// Renames without ever replacing another file (MDS-9).
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         // Not every file system can do this in one step.
@@ -131,7 +131,7 @@ pub fn sync_files(tx: &mut Tx, root: &Path, msg: MessageId, tags: &BTreeSet<Tag>
             // That file is gone or moved, and only `new` can tell which.
             eprintln!(
                 "Warning: {}: not renamed, because the index has another message there. Run 'notmuchmore new'.",
-                from.display()
+                harmless(&from.display().to_string())
             );
             continue;
         }
