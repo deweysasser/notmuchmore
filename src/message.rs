@@ -121,12 +121,11 @@ fn strip_mbox(raw: &[u8]) -> Option<&[u8]> {
 /// A header as UTF-8. Some programs write others without saying so, and then
 /// Windows-1252 is the best guess.
 fn as_utf8(value: &[u8]) -> Cow<'_, [u8]> {
-    match std::str::from_utf8(value) {
-        Ok(_) => Cow::Borrowed(value),
-        Err(_) => {
-            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(value);
-            Cow::Owned(text.into_owned().into_bytes())
-        }
+    if std::str::from_utf8(value).is_ok() {
+        Cow::Borrowed(value)
+    } else {
+        let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(value);
+        Cow::Owned(text.into_owned().into_bytes())
     }
 }
 
@@ -331,7 +330,7 @@ impl Walker<'_> {
         self.tok.index(text, out);
     }
 
-    fn message<'m>(&mut self, root: MessageRef<'m>) {
+    fn message(&mut self, root: MessageRef<'_>) {
         let mut stack = vec![root];
         while let Some(message) = stack.pop() {
             for part in message.parts() {
@@ -397,12 +396,12 @@ pub fn parser() -> MessageParser {
 
 /// Where the message starts, after an mbox `From ` line if there is one.
 pub fn after_mbox_line(raw: &[u8]) -> usize {
-    match raw.starts_with(b"From ") {
-        true => raw
-            .iter()
+    if raw.starts_with(b"From ") {
+        raw.iter()
             .position(|&b| b == b'\n')
-            .map_or(raw.len(), |n| n + 1),
-        false => 0,
+            .map_or(raw.len(), |n| n + 1)
+    } else {
+        0
     }
 }
 
@@ -421,8 +420,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
     let mut seen = std::collections::HashSet::new();
     let references = fields
         .first("References")
-        .map(header::parse_references)
-        .unwrap_or_default();
+        .map_or_default(header::parse_references);
     let last_ref = references.iter().rev().find(|r| **r != mid).cloned();
     let irt_ids = header::parse_references(irt);
     let parent = match irt_ids.first() {
@@ -483,6 +481,7 @@ pub fn parse(file: &[u8], cfg: &IndexConfig, tok: &mut Tokenizer) -> Option<Doc>
 }
 
 #[cfg(test)]
+#[allow(clippy::format_collect, clippy::format_push_string)] // building test input
 mod tests {
     use super::*;
     use crate::text::tests::assert_linear;
@@ -768,8 +767,8 @@ mod tests {
 
     #[test]
     fn dates_as_people_write_them() {
-        let date = |d: &str| doc(&format!("From: a@x\nDate: {d}\n\nx")).timestamp;
         const T: i64 = 1_796_119_200; // 2026-12-01 10:00:00 UTC
+        let date = |d: &str| doc(&format!("From: a@x\nDate: {d}\n\nx")).timestamp;
         for d in [
             "Tue, 01 Dec 2026 10:00:00 +0000",
             "Tue, 01 Dec 2026 11:00:00 +0100",

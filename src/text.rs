@@ -201,10 +201,9 @@ impl TagScanner {
             for (i, b) in tag.bytes().enumerate() {
                 match quote {
                     Some(q) if b == q => quote = None,
-                    Some(_) => {}
                     None if b == b'>' => return i + 1,
                     None if after_eq && (b == b'"' || b == b'\'') => quote = Some(b),
-                    None => {}
+                    Some(_) | None => {}
                 }
                 if !b.is_ascii_whitespace() {
                     after_eq = b == b'=';
@@ -249,21 +248,26 @@ fn decode_entities(text: &str, out: &mut String) {
             .take(32)
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'#')
             .count();
-        match entity(&tail[..len]) {
-            Some(c) => {
-                out.push(c);
-                rest = tail[len..].strip_prefix(';').unwrap_or(&tail[len..]);
-            }
-            None => {
-                out.push('&');
-                rest = tail;
-            }
+        if let Some(c) = entity(&tail[..len]) {
+            out.push(c);
+            rest = tail[len..].strip_prefix(';').unwrap_or(&tail[len..]);
+        } else {
+            out.push('&');
+            rest = tail;
         }
     }
     out.push_str(rest);
 }
 
 fn entity(name: &str) -> Option<char> {
+    /// HTML 4 Latin-1 entities, in order from U+00A0.
+    const LATIN1: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy \
+        reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 \
+        frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml \
+        Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave \
+        Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil \
+        egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde \
+        ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
     if name.is_empty() {
         return None;
     }
@@ -274,21 +278,12 @@ fn entity(name: &str) -> Option<char> {
         };
         return char::from_u32(code).filter(|c| !c.is_control() || c.is_whitespace());
     }
-    /// HTML 4 Latin-1 entities, in order from U+00A0.
-    const LATIN1: &str = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy \
-        reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 \
-        frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml \
-        Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave \
-        Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil \
-        egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde \
-        ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
     Some(match name {
         "amp" => '&',
         "lt" => '<',
         "gt" => '>',
-        "quot" => '"',
+        "quot" | "ldquo" | "rdquo" => '"',
         "apos" | "lsquo" | "rsquo" => '\'',
-        "ldquo" | "rdquo" => '"',
         "ndash" => '\u{2013}',
         "mdash" => '\u{2014}',
         "hellip" => '\u{2026}',

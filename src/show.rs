@@ -114,6 +114,7 @@ impl Item {
         &self.mid
     }
 
+    #[must_use]
     pub fn unmatched(self) -> Self {
         Item {
             matched: false,

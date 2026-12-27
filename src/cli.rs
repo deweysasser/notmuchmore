@@ -85,9 +85,10 @@ impl Options {
                         .as_slice()
                         .first()
                         .is_some_and(|a| DECRYPT.iter().any(|d| a == d));
-                let value = match alone {
-                    true => Some("true".into()),
-                    false => given.or_else(|| args.next().cloned()),
+                let value = if alone {
+                    Some("true".into())
+                } else {
+                    given.or_else(|| args.next().cloned())
                 };
                 values.push((
                     name.clone(),
@@ -163,7 +164,7 @@ impl Options {
         let words: Vec<&OsStr> = self
             .rest
             .iter()
-            .map(|w| w.as_os_str())
+            .map(std::ffi::OsString::as_os_str)
             .filter(|w| *w != "--")
             .collect();
         if words.iter().any(|w| w.as_bytes().starts_with(b"--")) {
@@ -240,9 +241,10 @@ impl Context {
                 .collect(),
             ..Scope::default()
         };
-        let parsed = match self.sexp {
-            true => sexp::parse(text, &scope)?,
-            false => query::parse(text, &scope)?,
+        let parsed = if self.sexp {
+            sexp::parse(text, &scope)?
+        } else {
+            query::parse(text, &scope)?
         };
         for w in &parsed.warnings {
             eprintln!("{w}");
@@ -258,9 +260,10 @@ impl Context {
 
     /// The mail root, if tags and file names are to be kept in step.
     fn sync_root(&self) -> Result<Option<PathBuf>> {
-        Ok(match self.config.boolean("maildir.synchronize_flags")? {
-            true => Some(self.config.paths()?.mail_root),
-            false => None,
+        Ok(if self.config.boolean("maildir.synchronize_flags")? {
+            Some(self.config.paths()?.mail_root)
+        } else {
+            None
         })
     }
 }
@@ -786,7 +789,7 @@ fn cmd_search(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
             let mut items = Items::new(style, out);
             match what {
                 "threads" => {
-                    search.threads(window, |t| items.item("thread:", thread_name(t).as_bytes()))?
+                    search.threads(window, |t| items.item("thread:", thread_name(t).as_bytes()))?;
                 }
                 "messages" => search.messages(window, |id, mid| {
                     let enough = match duplicate {
@@ -1242,10 +1245,10 @@ fn cmd_dump(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     let gzip = o.flag("gzip", false);
     let write = |out: &mut dyn Write| -> Result<()> {
         if !gzip {
-            return dump::dump(&store, node, format, include, out);
+            return dump::dump(&store, &node, format, include, out);
         }
         let mut z = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-        dump::dump(&store, node, format, include, &mut z)?;
+        dump::dump(&store, &node, format, include, &mut z)?;
         z.finish().map(|_| ()).map_err(write_error)
     };
     match o.get("output") {

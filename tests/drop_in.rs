@@ -92,7 +92,7 @@ fn insert_delivers_and_tags() {
 
     // `new` finds everything as it is.
     assert!(h.run(&["new"]).contains("No new mail."));
-    assert!(files(&h, "inbox/tmp").is_empty());
+    assert_eq!(files(&h, "inbox/tmp"), [] as [std::path::PathBuf; 0]);
     h.check();
 }
 
@@ -125,7 +125,7 @@ fn insert_leaves_nothing_behind_when_it_fails() {
     ] {
         assert_eq!(insert(&h, args, text).0, Some(1), "{args:?}");
     }
-    assert!(files(&h, "").is_empty());
+    assert_eq!(files(&h, ""), [] as [std::path::PathBuf; 0]);
     assert_eq!(
         insert(&h, &["--folder=inbox", "--keep"], "not a message").0,
         Some(0)
@@ -390,7 +390,7 @@ fn a_database_error_asks_the_mail_server_to_try_again() {
     )
     .unwrap();
     assert_eq!(insert(&h, &["--folder=inbox"], &mail("1")).0, Some(75));
-    assert!(files(&h, "").is_empty());
+    assert_eq!(files(&h, ""), [] as [std::path::PathBuf; 0]);
 }
 
 #[test]

@@ -136,23 +136,20 @@ impl KeyFile {
             Some(Line::Section(s)) => want.is_none_or(|w| w == s),
             _ => false,
         };
-        match self.lines.iter().position(|l| is(l, Some(section))) {
-            Some(start) => {
-                let mut at = self.lines[start + 1..]
-                    .iter()
-                    .position(|l| is(l, None))
-                    .map_or(self.lines.len(), |n| start + 1 + n);
-                while at > start + 1 && self.lines[at - 1].trim().is_empty() {
-                    at -= 1;
-                }
-                self.lines.insert(at, entry);
+        if let Some(start) = self.lines.iter().position(|l| is(l, Some(section))) {
+            let mut at = self.lines[start + 1..]
+                .iter()
+                .position(|l| is(l, None))
+                .map_or(self.lines.len(), |n| start + 1 + n);
+            while at > start + 1 && self.lines[at - 1].trim().is_empty() {
+                at -= 1;
             }
-            None => {
-                if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                    self.lines.push(String::new());
-                }
-                self.lines.extend([format!("[{section}]"), entry]);
+            self.lines.insert(at, entry);
+        } else {
+            if self.lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                self.lines.push(String::new());
             }
+            self.lines.extend([format!("[{section}]"), entry]);
         }
         Ok(())
     }
@@ -348,7 +345,7 @@ impl Config {
     }
 
     pub fn list(&self, key: &str) -> Vec<String> {
-        self.raw(key).map(|v| split_list(&v)).unwrap_or_default()
+        self.raw(key).map_or_default(|v| split_list(&v))
     }
 
     pub fn boolean(&self, key: &str) -> Result<bool> {
@@ -395,7 +392,6 @@ impl Config {
 
     /// Every setting as (key, raw value), sorted.
     pub fn all(&self) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
         const KEYS: [&str; 14] = [
             "database.autocommit",
             "database.backup_dir",
@@ -412,9 +408,10 @@ impl Config {
             "user.name",
             "user.primary_email",
         ];
+        let mut out = BTreeMap::new();
         for key in KEYS
             .iter()
-            .map(|k| k.to_string())
+            .map(std::string::ToString::to_string)
             .chain(FEATURES.iter().map(|f| format!("built_with.{f}")))
         {
             if let Some(v) = self.default(&key) {
@@ -551,17 +548,16 @@ impl Config {
         } else {
             database.join(".notmuch")
         };
-        let hook_dir = match configured("database.hook_dir") {
-            Some(p) => absolute(p.into())?,
-            None => {
-                let base = self
-                    .env
-                    .path("XDG_CONFIG_HOME")
-                    .or_else(|| Some(home.as_ref().ok()?.join(".config")));
-                base.map(|b| b.join("notmuch").join(profile(&self.env)).join("hooks"))
-                    .filter(|p| p.is_absolute() && p.is_dir())
-                    .unwrap_or_else(|| index_dir.join("hooks"))
-            }
+        let hook_dir = if let Some(p) = configured("database.hook_dir") {
+            absolute(p.into())?
+        } else {
+            let base = self
+                .env
+                .path("XDG_CONFIG_HOME")
+                .or_else(|| Some(home.as_ref().ok()?.join(".config")));
+            base.map(|b| b.join("notmuch").join(profile(&self.env)).join("hooks"))
+                .filter(|p| p.is_absolute() && p.is_dir())
+                .unwrap_or_else(|| index_dir.join("hooks"))
         };
         Ok(Paths {
             mail_root,
@@ -729,7 +725,7 @@ mod tests {
         }
     }
     fn strings(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+        v.iter().map(std::string::ToString::to_string).collect()
     }
 
     #[test]

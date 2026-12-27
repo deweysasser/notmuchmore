@@ -6,6 +6,7 @@ use crate::query::{BLANK, Node};
 use crate::store::{MessageId, Store, Tag, Tx, tags_of};
 use crossbeam_channel::Receiver;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -65,7 +66,7 @@ pub fn encode(bytes: &[u8]) -> String {
         if b.is_ascii_alphanumeric() || b"@=.,_+-".contains(&b) {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02x}"));
+            let _ = write!(out, "%{b:02x}");
         }
     }
     out

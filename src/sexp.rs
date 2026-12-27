@@ -179,7 +179,7 @@ impl Eval<'_> {
     fn query(&self, e: &Expr, of: Option<&Of>) -> Result<Node> {
         self.scope.spend(1)?;
         let items = match e {
-            Expr::Atom { text, quoted } => return self.atom(text, *quoted, of),
+            Expr::Atom { text, quoted } => return Self::atom(text, *quoted, of),
             Expr::List(items) => items,
         };
         let Some((head, args)) = items.split_first() else {
@@ -204,7 +204,7 @@ impl Eval<'_> {
                     _ => Node::And(none),
                 });
             }
-            "starts-with" => return self.starts(self.one(head, args)?, of),
+            "starts-with" => return Self::starts(Self::one(head, args)?, of),
             "regex" | "rx" => {
                 let key = of.and_then(|f| f.regex).ok_or_else(|| {
                     bad(format_args!(
@@ -212,7 +212,7 @@ impl Eval<'_> {
                         of.map_or("a word without a field", |f| f.name)
                     ))
                 })?;
-                let p = Pattern::new(self.one(head, args)?)?;
+                let p = Pattern::new(Self::one(head, args)?)?;
                 return Ok(Node::Stored(key, Test::Regex(p)));
             }
             "matching" | "of" => {
@@ -236,13 +236,13 @@ impl Eval<'_> {
         }
         match head {
             "infix" => {
-                let text = self.one(head, args)?;
-                let q = query::parse_at(text, self.scope, Field::Any, self.level + 1)?;
+                let text = Self::one(head, args)?;
+                let q = query::parse_at(text, self.scope, &Field::Any, self.level + 1)?;
                 return Ok(q.node);
             }
             "query" => {
-                let text = saved_query(self.scope, self.one(head, args)?)?;
-                let q = query::parse_at(text, self.scope, Field::Any, self.level + 1)?;
+                let text = saved_query(self.scope, Self::one(head, args)?)?;
+                let q = query::parse_at(text, self.scope, &Field::Any, self.level + 1)?;
                 return Ok(q.node);
             }
             "date" | "lastmod" => {
@@ -289,14 +289,14 @@ impl Eval<'_> {
         })
     }
 
-    fn one<'e>(&self, head: &str, args: &'e [Expr]) -> Result<&'e str> {
+    fn one<'e>(head: &str, args: &'e [Expr]) -> Result<&'e str> {
         match args {
             [Expr::Atom { text, .. }] => Ok(text),
             _ => Err(bad(format_args!("'{head}' takes one value"))),
         }
     }
 
-    fn atom(&self, text: &str, quoted: bool, of: Option<&Of>) -> Result<Node> {
+    fn atom(text: &str, quoted: bool, of: Option<&Of>) -> Result<Node> {
         if text.starts_with(',') && !quoted {
             return Err(bad(format_args!(
                 "undefined parameter '{}'",
@@ -336,7 +336,7 @@ impl Eval<'_> {
         Ok(words(field, text, !quoted, false))
     }
 
-    fn starts(&self, text: &str, of: Option<&Of>) -> Result<Node> {
+    fn starts(text: &str, of: Option<&Of>) -> Result<Node> {
         match of {
             None => Ok(words(Field::Any, text, false, true)),
             Some(f) if !f.wild => Err(bad(format_args!("'{}' does not support wildcards", f.name))),
@@ -564,7 +564,7 @@ mod tests {
             "(not (subject \"--\"))",
             deep.as_str(),
         ] {
-            assert!(parse(q, &scope()).is_err(), "{:.40}", q);
+            assert!(parse(q, &scope()).is_err(), "{q:.40}");
         }
     }
 }

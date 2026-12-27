@@ -116,9 +116,10 @@ pub fn run(store: &mut Store, config: &Config, mail: &[u8], options: &InsertOpti
         return Err(Error::msg("Error: there is no message on standard input."));
     }
 
-    let (file_mode, dir_mode) = match options.world_readable {
-        true => (0o644, 0o755),
-        false => (0o600, 0o700),
+    let (file_mode, dir_mode) = if options.world_readable {
+        (0o644, 0o755)
+    } else {
+        (0o600, 0o700)
     };
     let dir = in_folder("", "").under(&root);
     if options.create_folder {

@@ -31,6 +31,7 @@ const MAX_COPIES: usize = 1000;
 const MAX_PASSES: usize = 3;
 
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // command-line flags
 pub struct NewOptions {
     pub quiet: bool,
     pub verbose: bool,
@@ -303,7 +304,7 @@ impl Job<'_> {
             return Ok(());
         }
         let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
+            .map_or(1, std::num::NonZero::get)
             .min(MAX_THREADS);
         let (root, index) = (self.root.clone(), self.index.clone());
         std::thread::scope(|scope| {
@@ -744,11 +745,15 @@ mod tests {
         let old = SystemTimes::ago(100);
         let dirs = ["", "in", "in/cur", "in/new"];
         m.new_mail();
-        dirs.iter().for_each(|d| old.set(&m.root().join(d)));
+        for d in &dirs {
+            old.set(&m.root().join(d));
+        }
         m.new_mail();
         // Hidden from the scan: the directory still has the stored mtime.
         m.put("in/cur/2:2,", "b", "x");
-        dirs.iter().for_each(|d| old.set(&m.root().join(d)));
+        for d in &dirs {
+            old.set(&m.root().join(d));
+        }
         assert_eq!(m.new_mail().added, 0);
         let full = NewOptions {
             full_scan: true,
@@ -1218,10 +1223,14 @@ mod tests {
         m.put("in/cur/1:2,", "a", "x");
         let now = SystemTimes::ago(0);
         let dirs = ["", "in", "in/cur"].map(|d| m.root().join(d));
-        dirs.iter().for_each(|d| now.set(d));
+        for d in &dirs {
+            now.set(d);
+        }
         assert_eq!(m.new_mail().added, 1);
         m.put("in/cur/2:2,", "b", "x");
-        dirs.iter().for_each(|d| now.set(d));
+        for d in &dirs {
+            now.set(d);
+        }
         assert_eq!(m.new_mail().added, 1);
     }
 

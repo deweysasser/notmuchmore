@@ -419,10 +419,10 @@ impl Slice {
 impl Summary {
     pub fn text(&self) -> String {
         let date = reldate::format(self.timestamp, &Local::now());
-        let files = if self.files != self.total {
-            format!("({})", self.files)
-        } else {
+        let files = if self.files == self.total {
             String::new()
+        } else {
+            format!("({})", self.files)
         };
         format!(
             "thread:{} {date:>12} [{}/{}{files}] {}; {} ({})",
@@ -469,6 +469,7 @@ impl Summary {
 }
 
 #[cfg(test)]
+#[allow(clippy::format_collect, clippy::format_push_string)] // building test input
 mod tests {
     use super::*;
     use crate::message::{IndexConfig, parse};
@@ -609,7 +610,7 @@ mod tests {
                     let mut out = Vec::new();
                     let mut s = Search::new(
                         c,
-                        &query::parse(q, &Default::default())?.node,
+                        &query::parse(q, &query::Scope::default())?.node,
                         Exclude::False,
                         &[],
                     )?;
@@ -696,7 +697,7 @@ mod tests {
 
     fn lines(s: &Store, q: &str, exclude: Exclude, w: Window) -> Vec<String> {
         s.read(|c| {
-            let node = query::parse(q, &Default::default()).unwrap().node;
+            let node = query::parse(q, &query::Scope::default()).unwrap().node;
             let search = Search::new(c, &node, exclude, &["deleted".into()])?;
             let mut out = Vec::new();
             search.summaries(w, (", ", "| "), |s| {
@@ -757,7 +758,7 @@ mod tests {
         let (_d, s) = store(MAIL);
         s.read(|c| {
             let q = |t: &str| {
-                let node = query::parse(t, &Default::default()).unwrap().node;
+                let node = query::parse(t, &query::Scope::default()).unwrap().node;
                 Search::new(c, &node, Exclude::True, &["deleted".into()]).unwrap()
             };
             assert_eq!(

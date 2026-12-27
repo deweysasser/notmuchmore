@@ -33,7 +33,7 @@ impl Ignore {
                 Some(re) => {
                     out.regexes.push(Regex::new(re).map_err(|err| {
                         Error::msg(format!("Error: bad regex in new.ignore: {err}"))
-                    })?)
+                    })?);
                 }
                 None => {
                     out.names.insert(e.clone().into_bytes());
@@ -167,6 +167,7 @@ fn is_cycle(id: (u64, u64), mut above: Option<&Rc<Above>>) -> bool {
 }
 
 /// Scans the store. With `full`, stored mtimes are not trusted.
+#[allow(clippy::too_many_lines)]
 pub fn scan(c: &Connection, root: &Path, ignore: &Ignore, full: bool) -> Result<Scan> {
     let mut out = Scan::default();
     let mut stack: Vec<(Vec<u8>, Option<Rc<Above>>)> = vec![(Vec::new(), None)];

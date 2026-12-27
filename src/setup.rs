@@ -68,9 +68,10 @@ pub fn run(config: &mut Config, input: &mut dyn BufRead, out: &mut dyn Write) ->
         let old = config.list(key);
         let answer = ask(input, out, question, &old.join(" "))?;
         // Tags in the file may contain spaces, so keep an old value whole.
-        let tags = match answer == old.join(" ") {
-            true => old,
-            false => answer.split_whitespace().map(str::to_owned).collect(),
+        let tags = if answer == old.join(" ") {
+            old
+        } else {
+            answer.split_whitespace().map(str::to_owned).collect()
         };
         answers.push((key, tags));
     }
@@ -104,7 +105,10 @@ mod tests {
         assert_eq!(c.list("user.other_email"), ["a@x", "b;c@x"]);
         assert_eq!(c.get("database.path").as_deref(), Some("/mail"));
         assert_eq!(c.list("new.tags"), ["inbox", "new"]);
-        assert!(c.list("search.exclude_tags").is_empty());
+        assert_eq!(
+            c.list("search.exclude_tags"),
+            [] as [std::string::String; 0]
+        );
 
         // Pressing only Enter changes nothing, comments included.
         let text = std::fs::read_to_string(&file).unwrap();

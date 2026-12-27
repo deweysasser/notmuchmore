@@ -192,7 +192,7 @@ impl Store {
         // SQLite gives its other files the mode of this one.
         open_shared(dir, FILE_NAME)?;
         let mut store = Self::connect(dir)?;
-        let _guard = store.lock.acquire()?;
+        let guard = store.lock.acquire()?;
         if !store.has_tables()? {
             store
                 .conn
@@ -219,7 +219,7 @@ impl Store {
         store
             .conn
             .execute_batch("CREATE INDEX IF NOT EXISTS file_hash ON file(msg, hash)")?;
-        drop(_guard);
+        drop(guard);
         store.check_version()?;
         Ok(store)
     }
@@ -427,6 +427,7 @@ pub fn find(c: &Connection, mid: &str) -> Result<Option<MessageId>> {
 }
 
 /// A write transaction.
+#[allow(clippy::struct_field_names)]
 pub struct Tx<'a> {
     tx: Transaction<'a>,
     lock: &'a Lock,
@@ -468,18 +469,17 @@ impl Tx<'_> {
             .prepare_cached("SELECT id FROM dir WHERE path = ?")?
             .query_row([path], |r| r.get(0))
             .optional()?;
-        let id = match found {
-            Some(id) => id,
-            None => {
-                let parent = match path.iter().rposition(|&b| b == b'/') {
-                    _ if path.is_empty() => None,
-                    Some(n) => Some(self.dir(&path[..n])?),
-                    None => Some(self.dir(b"")?),
-                };
-                self.prepare_cached("INSERT INTO dir(path, folder, parent) VALUES(?, ?, ?)")?
-                    .execute(params![path, folder_of(path), parent])?;
-                self.last_insert_rowid()
-            }
+        let id = if let Some(id) = found {
+            id
+        } else {
+            let parent = match path.iter().rposition(|&b| b == b'/') {
+                _ if path.is_empty() => None,
+                Some(n) => Some(self.dir(&path[..n])?),
+                None => Some(self.dir(b"")?),
+            };
+            self.prepare_cached("INSERT INTO dir(path, folder, parent) VALUES(?, ?, ?)")?
+                .execute(params![path, folder_of(path), parent])?;
+            self.last_insert_rowid()
         };
         self.dirs.insert(path.to_owned(), id);
         Ok(id)
@@ -638,12 +638,11 @@ impl Tx<'_> {
             threads.extend(found.map(|(_, t): (i64, i64)| t));
             targets.push(found);
         }
-        let thread = match threads.pop_first() {
-            Some(lowest) => lowest,
-            None => {
-                self.thread += 1;
-                self.thread
-            }
+        let thread = if let Some(lowest) = threads.pop_first() {
+            lowest
+        } else {
+            self.thread += 1;
+            self.thread
         };
         for other in threads {
             self.prepare_cached("UPDATE message SET thread = ? WHERE thread = ?")?
@@ -975,6 +974,7 @@ impl Tx<'_> {
 }
 
 #[cfg(test)]
+#[allow(clippy::format_collect, clippy::format_push_string)] // building test input
 pub(crate) mod tests {
     use super::*;
     use crate::text::Tokenizer;
@@ -989,8 +989,8 @@ pub(crate) mod tests {
     fn doc(mid: &str, refs: &[&str], body: &str) -> Doc {
         let mut d = Doc {
             mid: mid.into(),
-            refs: refs.iter().map(|s| s.to_string()).collect(),
-            parent: refs.last().map(|s| s.to_string()),
+            refs: refs.iter().map(std::string::ToString::to_string).collect(),
+            parent: refs.last().map(std::string::ToString::to_string),
             ..Doc::default()
         };
         Tokenizer::new().index(body, &mut d.columns[0]);
@@ -1058,7 +1058,11 @@ pub(crate) mod tests {
             doc("d", &["gone2"], ""),
             doc("e", &["gone2"], ""),
         ];
-        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        let set = |v: &[&str]| {
+            v.iter()
+                .map(std::string::ToString::to_string)
+                .collect::<BTreeSet<_>>()
+        };
         let want = BTreeSet::from([set(&["a", "b", "c"]), set(&["d", "e"])]);
         let (_dir, mut s) = store();
         for order in permutations(docs.len()) {
@@ -1201,6 +1205,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reopen_and_find() {
+        use std::os::unix::fs::PermissionsExt;
         let (dir, mut s) = store();
         let long = "x".repeat(200);
         let mut d = doc(&long, &["ghost"], "");
@@ -1228,7 +1233,6 @@ pub(crate) mod tests {
         assert!(e.contains("no database"), "{e}");
         Store::create(dir.path()).unwrap();
         assert!(Store::exists(dir.path()) && Store::open(dir.path()).is_ok());
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(dir.path().join("idx"))
                 .unwrap()

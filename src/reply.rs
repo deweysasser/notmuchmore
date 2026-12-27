@@ -199,9 +199,10 @@ fn base64(data: &[u8]) -> String {
             n << 8 | usize::from(three.get(i).copied().unwrap_or(0))
         });
         for i in 0..4 {
-            out.push(match i <= three.len() {
-                true => char::from(DIGITS[n >> (18 - 6 * i) & 63]),
-                false => '=',
+            out.push(if i <= three.len() {
+                char::from(DIGITS[n >> (18 - 6 * i) & 63])
+            } else {
+                '='
             });
         }
     }
@@ -241,10 +242,10 @@ fn encoded_if(text: &str, needs: impl Fn(&str) -> bool) -> String {
 }
 
 fn encoded_list(list: &[Mailbox]) -> String {
-    let one = |m: &Mailbox| match m.name.is_ascii() {
-        true => m.to_string(),
-        // A comma left as it is would start another recipient.
-        false => {
+    let one = |m: &Mailbox| {
+        if m.name.is_ascii() {
+            m.to_string()
+        } else {
             let needs = |w: &str| !w.is_ascii() || w.contains(message::is_special);
             format!("{} <{}>", encoded_if(&m.name, needs), m.address)
         }

@@ -292,7 +292,9 @@ pub fn keep_ordered(
     }
     let mut good = Set::default();
     for ((doc, _), mut lists) in places {
-        lists.iter_mut().for_each(|l| l.sort_unstable());
+        for l in &mut lists {
+            l.sort_unstable();
+        }
         if in_order(&lists, span) {
             good.insert(doc);
         }

@@ -5,6 +5,7 @@
 //! malformed ones.
 
 use sha1::{Digest, Sha1};
+use std::fmt::Write as _;
 
 /// notmuch replaces longer IDs with a hash (DAT-8).
 const NOTMUCH_MAX_ID: usize = 189;
@@ -222,8 +223,11 @@ fn sha1_id(parts: &[&[u8]]) -> String {
     for p in parts {
         h.update(p);
     }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("notmuch-sha1-{hex}")
+    let mut id = String::from("notmuch-sha1-");
+    for b in h.finalize() {
+        let _ = write!(id, "{b:02x}");
+    }
+    id
 }
 
 /// A short hash of a file's bytes.

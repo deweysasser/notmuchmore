@@ -12,6 +12,7 @@ use chrono::{DateTime, Local};
 use rusqlite::{Connection, OptionalExtension, ToSql};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Nesting allowed in a query, so that parsing cannot exhaust the stack.
 const MAX_DEPTH: usize = 200;
@@ -304,7 +305,7 @@ impl Lexer<'_> {
                     }
                 }
                 '*' if tail.is_empty() || tail.starts_with([' ', ')', '\t', '\n']) => {
-                    out.push(Token::Star)
+                    out.push(Token::Star);
                 }
                 '"' => {
                     self.rest = tail;
@@ -494,7 +495,7 @@ impl Lexer<'_> {
             "*" => return Ok(Node::HasWords(field)),
             _ => {}
         }
-        let q = parse_at(text, self.scope, field, self.level + 1)?;
+        let q = parse_at(text, self.scope, &field, self.level + 1)?;
         self.warnings.extend(q.warnings);
         Ok(q.node)
     }
@@ -518,7 +519,7 @@ pub(crate) fn saved_query<'a>(scope: &'a Scope, name: &str) -> Result<&'a str> {
 
 /// Joins `a NEAR b` into one term. Without a plain word on both sides these
 /// are ordinary words.
-fn join_near(tokens: Vec<Token>, field: &Field) -> Result<Vec<Token>> {
+fn join_near(tokens: &[Token], field: &Field) -> Result<Vec<Token>> {
     let word = |t: Option<&Token>| match t {
         Some(Token::Term(None, Node::Text(t))) if t.words.len() == 1 && !t.prefix => {
             Some(t.words[0].clone())
@@ -756,10 +757,10 @@ fn lone_id(text: &str) -> Option<&str> {
 /// Parses a query.
 pub fn parse(text: &str, scope: &Scope) -> Result<Query> {
     scope.spent.set(0);
-    parse_at(text, scope, Field::Any, 0)
+    parse_at(text, scope, &Field::Any, 0)
 }
 
-pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) -> Result<Query> {
+pub(crate) fn parse_at(text: &str, scope: &Scope, field: &Field, level: usize) -> Result<Query> {
     if level > MAX_LEVEL {
         return Err(Error::msg(
             "Error: queries are nested too deeply. Does a saved query use itself?",
@@ -790,7 +791,7 @@ pub(crate) fn parse_at(text: &str, scope: &Scope, field: Field, level: usize) ->
         level,
         warnings: Vec::new(),
     };
-    let mut tokens = join_near(lexer.tokens()?, &field)?;
+    let mut tokens = join_near(&lexer.tokens()?, field)?;
     // Drop every `)` that closes nothing.
     let mut open = 0usize;
     let count = tokens.len();
@@ -906,7 +907,7 @@ impl Node {
                 for n in all {
                     match n {
                         _ if n.as_tag().is_some() && out.is_sparse() => {
-                            n.keep_tagged(c, &mut out)?
+                            n.keep_tagged(c, &mut out)?;
                         }
                         // Saves finding all messages first.
                         Node::Not(n) => out.remove(&n.matches(c)?),
@@ -1055,16 +1056,11 @@ impl Text {
     fn fts(&self) -> String {
         let (column, name) = self.field.fts();
         let column = column.map_or(String::new(), |c| format!("{c} : "));
-        let tokens: String = self
-            .words
-            .iter()
-            .map(|w| {
-                format!(
-                    "{name}{}\x1f",
-                    if self.stem { text::stem(w) } else { w.clone() }
-                )
-            })
-            .collect();
+        let tokens: String = self.words.iter().fold(String::new(), |mut out, w| {
+            let w = if self.stem { text::stem(w) } else { w.clone() };
+            let _ = write!(out, "{name}{w}\x1f");
+            out
+        });
         format!(
             "{column}\"{tokens}\"{}",
             if self.prefix { " *" } else { "" }
@@ -1162,12 +1158,13 @@ mod tests {
             );
             // Here some cannot be told apart, which must not pass unnoticed.
             let text = format!("tag:t and (id:{id} or id:z)");
-            match id.ends_with(')') {
-                true => assert!(parse(&text, &Scope::default()).is_err(), "{text}"),
-                false => ok(
+            if id.ends_with(')') {
+                assert!(parse(&text, &Scope::default()).is_err(), "{text}");
+            } else {
+                ok(
                     text,
                     Node::And(vec![tag(), Node::Ids(vec![id.to_owned(), "z".into()])]),
-                ),
+                );
             }
         }
         let two = parse("((id:a) or (mid:\"b\"))", &Scope::default()).unwrap();

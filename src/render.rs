@@ -48,9 +48,10 @@ fn inside(part: MessagePart<'_>) -> Vec<MessagePart<'_>> {
 }
 
 fn unix_lines(text: Cow<'_, str>) -> String {
-    match text.contains("\r\n") {
-        true => text.replace("\r\n", "\n"),
-        false => text.into_owned(),
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n")
+    } else {
+        text.into_owned()
     }
 }
 
@@ -302,7 +303,7 @@ impl Mail {
                     Leaf::Text(unix_lines(message::part_text(&part).unwrap_or_default()))
                 }
                 _ if attachment => Leaf::Attachment(
-                    part.attachment_name().map(one_line).unwrap_or_default(),
+                    part.attachment_name().map_or_default(one_line),
                     content_type(&part),
                 ),
                 _ => Leaf::Other(content_type(&part)),

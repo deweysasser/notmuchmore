@@ -20,6 +20,7 @@ pub enum Dedup {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // command-line flags
 pub struct Options {
     pub sender: bool,
     pub recipients: bool,
@@ -50,14 +51,16 @@ impl Found {
     }
 
     pub fn text(&self, o: &Options) -> String {
-        let who = match o.address_only {
-            true => self.who.address.clone(),
-            false => self.who.to_string(),
+        let who = if o.address_only {
+            self.who.address.clone()
+        } else {
+            self.who.to_string()
         };
         let who = one_line(&who);
-        match o.count {
-            true => format!("{}\t{who}", self.count),
-            false => who,
+        if o.count {
+            format!("{}\t{who}", self.count)
+        } else {
+            who
         }
     }
 }
@@ -128,6 +131,7 @@ fn recipients(c: &Connection, root: &Path, id: i64) -> Result<Vec<Mailbox>> {
 }
 
 /// Calls `f` with each result, as soon as that is possible.
+#[allow(clippy::missing_panics_doc)] // the `expect` follows a push
 pub fn addresses(
     c: &Connection,
     root: &Path,

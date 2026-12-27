@@ -8,7 +8,8 @@ use crate::search::sanitize;
 use crate::store::{Store, Tag, find, tags_of};
 use crate::tagop::{self, Change, TagOp, decode, encode};
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
@@ -23,6 +24,7 @@ pub enum Format {
 
 /// Which kinds of data to read or write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Include {
     pub config: bool,
     pub properties: bool,
@@ -91,7 +93,7 @@ fn io_error(e: io::Error) -> Error {
 /// Writes messages matching `query`, in order of message ID (DMP-8).
 pub fn dump(
     store: &Store,
-    node: Node,
+    node: &Node,
     format: Format,
     include: Include,
     out: &mut dyn Write,
@@ -167,7 +169,7 @@ fn write_message(
         let mut rows = q.query([id])?;
         while let Some(r) = rows.next()? {
             let (k, v): (String, String) = (r.get(0)?, r.get(1)?);
-            line += &format!(" {}={}", encode_key(&k), encode(v.as_bytes()));
+            let _ = write!(line, " {}={}", encode_key(&k), encode(v.as_bytes()));
         }
         if !line.is_empty() {
             writeln!(out, "#= {}{line}", encode(mid.as_bytes())).map_err(io_error)?;
@@ -220,17 +222,17 @@ pub fn restore(store: &mut Store, input: impl Read, o: &RestoreOptions) -> Resul
                     if !harmless {
                         eprintln!("Restored setting: {}={}", sanitize(k), sanitize(v));
                     }
-                    tx.set_config(k, v)?
+                    tx.set_config(k, v)?;
                 }
                 Err(e) => warn!("{e} (skipping)"),
             }
         }
         // Several lines may name one message; all of them count.
-        let mut seen = HashMap::new();
+        let mut seen = HashSet::new();
         for (mid, props) in &parsed.properties {
             match find(tx, mid)? {
                 Some(msg) => {
-                    let again = seen.insert(msg, ()).is_some();
+                    let again = !seen.insert(msg);
                     tx.set_properties(msg, props, again || o.accumulate)?;
                 }
                 None => warn!("cannot apply properties to missing message: {mid}"),
@@ -280,7 +282,7 @@ fn read(input: impl Read, o: &RestoreOptions) -> Result<Parsed> {
             match (o.include.config, pair(rest, b' ')) {
                 (true, Some((k, v))) => out.config.push((k, v)),
                 (true, None) => {
-                    warn!("cannot parse config line: {} (skipping)", shown())
+                    warn!("cannot parse config line: {} (skipping)", shown());
                 }
                 _ => {}
             }
@@ -361,7 +363,7 @@ fn tag_line(text: &[u8], format: Format) -> Result<Option<(String, Vec<TagOp>)>>
     let Some(line) = tagop::parse_line(text)? else {
         return Ok(None);
     };
-    match query::parse(line.query, &Default::default())?.node {
+    match query::parse(line.query, &query::Scope::default())?.node {
         Node::Ids(mut ids) if ids.len() == 1 => Ok(Some((ids.remove(0), line.ops))),
         _ => Err(Error::msg(format!("not an id query: {}", line.query))),
     }
@@ -396,7 +398,7 @@ mod tests {
     }
     fn dumped(s: &Store, format: Format) -> String {
         let mut out = Vec::new();
-        dump(s, Node::All, format, Include::ALL, &mut out).unwrap();
+        dump(s, &Node::All, format, Include::ALL, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
     fn load(s: &mut Store, text: impl AsRef<[u8]>, accumulate: bool) -> Result<()> {

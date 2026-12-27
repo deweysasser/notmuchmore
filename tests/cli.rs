@@ -133,7 +133,7 @@ fn a_tag_change_reaches_only_what_was_asked_for() {
         "tag:hit",
     ]);
     let mut hit: Vec<&str> = hit.lines().collect();
-    hit.sort();
+    hit.sort_unstable();
     assert_eq!(hit, ["id:a@x", "id:b@x"]);
     // Nothing to look for, so nothing to change.
     for query in ["--", "not \"--\"", "not"] {
@@ -216,7 +216,7 @@ fn printed_ids_are_raw_and_find_their_message() {
             "*",
         ]);
         let mut got: Vec<&str> = out.split_terminator(end).collect();
-        got.sort();
+        got.sort_unstable();
         assert_eq!(got, want);
     }
     for (i, term) in want.iter().enumerate() {
@@ -268,7 +268,7 @@ fn ids_that_raw_text_would_misread_are_quoted() {
     h.run(&["new"]);
     let mut want: Vec<&str> = odd.iter().map(|(_, term)| *term).collect();
     want.push("id:0@x");
-    want.sort();
+    want.sort_unstable();
     for (format, end) in [("text", '\n'), ("text0", '\0')] {
         let out = h.run(&[
             "search",
@@ -277,7 +277,7 @@ fn ids_that_raw_text_would_misread_are_quoted() {
             "*",
         ]);
         let mut got: Vec<&str> = out.split_terminator(end).collect();
-        got.sort();
+        got.sort_unstable();
         assert_eq!(got, want);
     }
     for (i, term) in want.iter().enumerate() {

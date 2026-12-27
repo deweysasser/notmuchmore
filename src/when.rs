@@ -298,7 +298,7 @@ impl Expr {
             let num = |s: &str| s.parse::<u32>().ok().filter(|_| s.len() <= 2);
             match (sep, a.len(), b.len()) {
                 (':', 1 | 2, 2) if c.is_none_or(|c| c.len() == 2) => {
-                    self.time(num(a)?, num(b), c.and_then(num))?
+                    self.time(num(a)?, num(b), c.and_then(num))?;
                 }
                 // YYYY-MM[-DD]
                 ('-', 4, _) => {
@@ -316,12 +316,12 @@ impl Expr {
                 // M/D[/Y]
                 ('/', ..) => {
                     let y = c.map(|c| full_year(c).ok_or(())).transpose().ok()?;
-                    self.date(y, num(a)?, Some(num(b)?))?
+                    self.date(y, num(a)?, Some(num(b)?))?;
                 }
                 // D-M[-Y], D.M[.Y]
                 ('-' | '.', ..) => {
                     let y = c.map(|c| full_year(c).ok_or(())).transpose().ok()?;
-                    self.date(y, num(b)?, Some(num(a)?))?
+                    self.date(y, num(b)?, Some(num(a)?))?;
                 }
                 _ => return None,
             }
@@ -395,6 +395,7 @@ impl Expr {
         None
     }
 
+    #[allow(clippy::too_many_lines)]
     fn resolve(&self, now: DateTime<Local>) -> Option<(i64, i64)> {
         if let Some(t) = self.epoch {
             return Some((t, t));
@@ -609,8 +610,8 @@ mod tests {
     fn zones_epochs_and_open_ends() {
         let now = Local::now();
         let r = |t: &str| range(t, now).unwrap();
-        assert_eq!(r("2025-02-28_10:00_+0200"), (1740729600, 1740729659));
-        assert_eq!(r("2025-02-28_EET"), (1740693600, 1740779999));
+        assert_eq!(r("2025-02-28_10:00_+0200"), (1_740_729_600, 1_740_729_659));
+        assert_eq!(r("2025-02-28_EET"), (1_740_693_600, 1_740_779_999));
         assert_eq!(r("@5..@7"), (5, 7));
         assert_eq!(r("@5.."), (5, i64::MAX));
         assert_eq!(r("..@7"), (1, 7));
