@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 
 use crate::commands::hello::HelloArgs;
 use crate::logging::LoggingArgs;
+use crate::stats::StatsArgs;
 
 /// Root of the command line.
 ///
@@ -20,6 +21,9 @@ use crate::logging::LoggingArgs;
 pub struct Cli {
     #[command(flatten)]
     pub logging: LoggingArgs,
+
+    #[command(flatten)]
+    pub stats: StatsArgs,
 
     #[command(subcommand)]
     pub command: Option<Command>,

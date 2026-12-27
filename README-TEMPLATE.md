@@ -9,6 +9,7 @@ A template repository for Rust CLI programs, with batteries included.
   cancelled on SIGINT/SIGTERM
 - **Structured logging**: [tracing](https://docs.rs/tracing) on stderr, human-readable in a terminal and JSON
   elsewhere, with field layouts for Datadog, Elastic (ECS), Google Cloud, Loki, OpenTelemetry and VictoriaLogs
+- **Metrics**: one API (`stats::count`, `gauge`, `observe`) sending to StatsD, Prometheus and OpenTelemetry (OTLP), each off until its switch is set, any number at once
 - **Unix exit codes**: 0, 1 for errors, 2 for usage errors, 128+N for signal N
 - **Version from git**: `build.rs` embeds a semver string derived from `git describe`
 - **Testing**: the whole program runs in-process with captured stdout/stderr; end-to-end tests run the binary
@@ -157,6 +158,40 @@ Fields of enclosing spans are included, the innermost span winning on name clash
 
 The **Error** column is where a field named `error` goes, e.g. `tracing::error!(error = %e, "failed")`.
 
+## Metrics
+
+Record metrics with the `stats` module. Every backend that is on receives every measurement;
+with none on, the calls do nothing.
+
+```rust
+use crate::stats;
+
+stats::count("jobs.done", 1, &[("queue", queue)]);
+stats::gauge("queue.depth", depth as f64, &[]);
+let started = std::time::Instant::now();
+// ...
+stats::since("job.duration", started, &[]); // a histogram, in seconds
+```
+
+| Flag | Env | Backend |
+|---|---|---|
+| `--statsd <HOST:PORT>` | `STATSD_ADDR` | StatsD over UDP, DogStatsD tags (`name:1\|c\|#queue:fast`) |
+| `--prometheus <ADDR>` | `PROMETHEUS_LISTEN` | Serves `/metrics` on `ADDR` (e.g. `:9090`). For long-running programs |
+| `--otlp-metrics <URL>` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTLP/HTTP, e.g. `http://localhost:4318/v1/metrics` |
+| `--stats-prefix <PREFIX>` | `STATS_PREFIX` | Prefix for every name; default the program name |
+
+- Nothing is sent and no port is opened unless a switch is set. Each one that is set runs alongside the others.
+- If a backend can't start (port in use, bad URL), the program exits 1 before running the command.
+- StatsD and OTLP are buffered and flushed on exit, so short-lived programs still deliver.
+  OTLP also exports every `OTEL_METRIC_EXPORT_INTERVAL` (default 60s), and honors the standard
+  `OTEL_EXPORTER_OTLP_*` variables (headers, timeout, compression) and `OTEL_SERVICE_NAME`/`OTEL_RESOURCE_ATTRIBUTES`.
+  https uses rustls with the `ring` provider.
+- Names are dot-separated and prefixed: `rust-program.jobs.done` in StatsD and OTLP,
+  `rust_program_jobs_done_total` in Prometheus (counters get `_total`). Prometheus also serves
+  `process_*` metrics on Linux.
+- Prometheus fixes a metric's labels at first use; later uses of that name with other tag keys are dropped, with a warning.
+- Keep tag values low-cardinality: each distinct value is a separate series.
+
 ## Building and Testing
 
 ```bash
@@ -218,6 +253,7 @@ The container image is a static binary on `gcr.io/distroless/static:nonroot`: no
 │   ├── lib.rs               # App: parse, set up logging, run; exit codes
 │   ├── cli.rs               # Root command line and Command enum
 │   ├── logging.rs           # Logging flags, log targets, JSON formatter
+│   ├── stats/               # Metrics flags and API; statsd.rs, prometheus.rs, otlp.rs backends
 │   ├── io.rs                # Injectable stdout/stderr
 │   ├── signals.rs           # SIGINT/SIGTERM and exit statuses
 │   └── commands/

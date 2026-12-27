@@ -31,6 +31,8 @@ impl HelloArgs {
         }
 
         writeln!(ctx.stdout.clone(), "Hello, {}!", self.name)?;
+        // Metrics go to whichever backends are on (--statsd, --prometheus, --otlp-metrics).
+        crate::stats::count("greetings", 1, &[]);
         Ok(())
     }
 }

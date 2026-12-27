@@ -7,9 +7,11 @@ pub mod commands;
 pub mod io;
 pub mod logging;
 pub mod signals;
+pub mod stats;
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +27,9 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_ERROR: u8 = 1;
 /// The command line was invalid. `main` reports 128+N when stopped by signal N.
 pub const EXIT_USAGE: u8 = 2;
+
+/// How long exiting waits to flush metrics.
+const STATS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Program version, from git at build time (see `build.rs`).
 pub const VERSION: &str = env!("APP_VERSION");
@@ -74,17 +79,39 @@ impl App {
         let command = self.cli.command();
         tracing::debug!(version = VERSION, command = command.name(), "Starting");
 
+        // Metrics backends named on the command line; none means no sockets or ports.
+        let config = self.cli.stats.config(env!("CARGO_PKG_NAME"), VERSION);
+        let stats = if config.enabled() {
+            match stats::start(&config).await {
+                Ok(running) => Some(running),
+                Err(e) => {
+                    tracing::error!(error = format!("{e:#}"), "Starting metrics failed");
+                    return EXIT_ERROR;
+                }
+            }
+        } else {
+            None
+        };
+
         let ctx = Context {
             stdout: self.io.stdout.clone(),
             cancel,
         };
-        match command.run(&ctx).await {
+        let code = match command.run(&ctx).await {
             Ok(()) => EXIT_OK,
             Err(e) => {
                 tracing::error!(error = format!("{e:#}"), "Program failed");
                 EXIT_ERROR
             }
+        };
+
+        // Flush even when cancelled by a signal.
+        if let Some(stats) = stats
+            && let Err(e) = stats.close(STATS_FLUSH_TIMEOUT).await
+        {
+            tracing::warn!(error = format!("{e:#}"), "Flushing metrics failed");
         }
+        code
     }
 }
 
