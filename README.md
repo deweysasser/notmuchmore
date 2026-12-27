@@ -20,6 +20,13 @@ Not there:
 - `notmuch git`, and other programs that come with notmuch. If they are
   installed, `notmuchmore git` runs them, but `notmuch-git` uses the library.
 
+## Install
+
+Download a binary from the GitHub releases page (Linux x86_64, glibc 2.39 or
+later, as in Ubuntu 24.04), or build it:
+
+    cargo install --git https://github.com/deweysasser/notmuchmore
+
 ## Moving from notmuch
 
     cargo build --release
@@ -40,6 +47,8 @@ mail files to match tags, so run `new` in the other one afterwards.
 ## Tests
 
     cargo test
+    tests/diff/docker.sh                                    # against notmuch 0.38.3 in docker
+    tests/diff/docker.sh --base debian:sid                  # against the newest packaged notmuch
     NOTMUCH_REF=/usr/bin/notmuch tests/diff/run.py          # small built-in corpus
     NOTMUCH_REF=/usr/bin/notmuch tests/diff/run.py --mail ~/mail --words invoice
     python3 tests/diff/idfuzz.py /usr/bin/notmuch target/release/notmuchmore /tmp/idfuzz 1
@@ -53,3 +62,7 @@ hard links to your mail and changes nothing in the original folder.
 (or `$SQLITE_TMPDIR`).
 
 The design and its reasons are in `docs/specs/`.
+
+## License
+
+MIT. See `LICENSE`.

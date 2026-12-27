@@ -266,7 +266,10 @@ def undated(text):
 
 
 def build_program():
-    """An old binary would pass without testing anything."""
+    """An old binary would pass without testing anything. docker.sh builds it
+    outside the container and sets NMDIFF_NO_BUILD."""
+    if os.environ.get("NMDIFF_NO_BUILD"):
+        return
     root = os.path.join(HERE, "../..")
     subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=root, check=True)
 
