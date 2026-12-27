@@ -269,8 +269,9 @@ impl Context {
 const NOTMUCH: &str = "0.40";
 
 /// Programs that run `notmuch --version` look for a version of notmuch.
+/// Ours comes from git at build time (see `build.rs`).
 fn version() -> String {
-    let ours = concat!("notmuchmore ", env!("CARGO_PKG_VERSION"));
+    let ours = concat!("notmuchmore ", env!("APP_VERSION"));
     let name = std::env::args_os().next().unwrap_or_default();
     match Path::new(&name).file_name() {
         Some(n) if n == "notmuch" => format!("notmuch {NOTMUCH} ({ours})"),

@@ -27,8 +27,9 @@ Not there:
 
 ## Install
 
-Download a binary from the GitHub releases page (Linux x86_64, glibc 2.39 or
-later, as in Ubuntu 24.04), or build it:
+Download a binary from the GitHub releases page: Linux (static, musl) and macOS,
+each for amd64 and arm64. A container image is at
+`ghcr.io/deweysasser/notmuchmore`. Or build it:
 
     cargo install --git https://github.com/deweysasser/notmuchmore
 
@@ -48,6 +49,20 @@ applies tags, properties and saved searches, and names each setting it left out.
 be in `notmuchmore.db-wal`, so copy both files or, better, use `dump`. If
 `maildir.synchronize_flags` is on, as it is by default, both programs rename
 mail files to match tags, so run `new` in the other one afterwards.
+
+## Building and releases
+
+The build, CI and release come from the
+[rust-program](https://github.com/deweysasser/rust-program) template; see
+`README-TEMPLATE.md` (`make`, `make test`, `make vet`, `make deny`, `make image`).
+The version comes from `git describe`. Pushing a `v1.2.3` tag builds the release.
+To take in changes to the template:
+
+    git remote add template https://github.com/deweysasser/rust-program
+    git fetch template && git merge template/main
+
+Commit messages follow Conventional Commits (`make hooks` installs a check); the
+release notes are made from them.
 
 ## Tests
 

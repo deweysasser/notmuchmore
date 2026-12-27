@@ -3,6 +3,7 @@ members = ["crates/fts5-pretok"]
 
 [package]
 name = "notmuchmore"
+# Builds take their version from git (see build.rs); this is the fallback.
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -32,4 +33,11 @@ unicode-normalization = "0.1"
 tempfile = "3"
 
 [profile.release]
+lto = true
+codegen-units = 1
+# Line numbers in panic backtraces: keep the line tables, so no strip.
 debug = "line-tables-only"
+strip = false
+
+[lints.rust]
+unsafe_code = "forbid"

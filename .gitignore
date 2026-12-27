@@ -1,3 +1,8 @@
+/target
+/dist
+CHANGELOG.md
+.idea
+.vscode
+.env*
 __pycache__/
 /.superpowers
-/target
