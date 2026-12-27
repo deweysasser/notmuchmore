@@ -1,45 +1,51 @@
 //! Dates as search results show them (§11.3).
 
-use chrono::{DateTime, Datelike, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 
 const DAY: i64 = 24 * 60 * 60;
 
 /// Formats `then` relative to `now`, in the time zone of `now`.
-pub fn format<Z: TimeZone>(then: i64, now: &DateTime<Z>) -> String
-where
-    Z::Offset: std::fmt::Display,
-{
-    let Some(t) = now.timezone().timestamp_opt(then, 0).single() else {
+pub fn format(then: i64, now: &ZonedDateTime) -> String {
+    let Ok(t) = Timestamp::from_second(then) else {
         return "unknown date".to_owned();
     };
-    let age = now.timestamp() - then;
-    let days = now.num_days_from_ce() - t.num_days_from_ce();
+    let t = ZonedDateTime::new(t, now.time_zone().clone());
+    let age = now.timestamp().as_second() - then;
+    let days = now
+        .date()
+        .since(t.date())
+        .map_or(i64::MAX, |s| i64::from(s.get_days()));
     if age < 0 {
         "the future".to_owned()
     } else if age < 60 * 60 {
         format!("{} mins. ago", age / 60)
     } else if days == 0 {
-        t.format("Today %R").to_string()
+        t.strftime("Today %R").to_string()
     } else if days == 1 {
-        t.format("Yest. %R").to_string()
+        t.strftime("Yest. %R").to_string()
     } else if age < 7 * DAY {
-        t.format("%a. %R").to_string()
+        t.strftime("%a. %R").to_string()
     } else if age < 180 * DAY {
-        t.format("%B %d").to_string()
+        t.strftime("%B %d").to_string()
     } else {
-        t.format("%F").to_string()
+        t.strftime("%F").to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, Utc};
+    use jiff::civil::date;
+    use jiff::tz::{Offset, TimeZone};
 
     #[test]
     fn observed_formats() {
-        let now = Utc.with_ymd_and_hms(2026, 12, 24, 3, 34, 46).unwrap();
-        let ago = |s: i64| format(now.timestamp() - s, &now);
+        let now = date(2026, 12, 24)
+            .at(3, 34, 46, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap();
+        let secs = now.timestamp().as_second();
+        let ago = |s: i64| format(secs - s, &now);
         assert_eq!(ago(-5), "the future");
         assert_eq!(ago(5 * 60 + 3), "5 mins. ago");
         assert_eq!(ago(3 * 3600), "Today 00:34");
@@ -49,7 +55,7 @@ mod tests {
         assert_eq!(ago(200 * DAY), "2026-06-07");
         assert_eq!(format(0, &now), "1970-01-01");
         assert_eq!(format(i64::MAX, &now), "unknown date");
-        let west = now.with_timezone(&FixedOffset::west_opt(5 * 3600).unwrap());
-        assert_eq!(format(now.timestamp() - 3 * 3600, &west), "Today 19:34");
+        let west = now.with_time_zone(TimeZone::fixed(Offset::constant(-5)));
+        assert_eq!(format(secs - 3 * 3600, &west), "Today 19:34");
     }
 }

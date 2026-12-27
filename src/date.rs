@@ -1,7 +1,7 @@
 //! Dates in mail headers. Old and broken programs write many forms, and a
 //! message whose date is not understood sorts as if it were from 1970.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use jiff::civil::DateTime;
 
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -45,11 +45,17 @@ pub fn parse_zoned(text: &str) -> Option<(i64, i64)> {
         hour = hour % 12 + if pm { 12 } else { 0 };
     }
     // A leap second counts as the second after it.
-    let time = NaiveDate::from_ymd_opt(f.year?, f.month?, f.day?)?.and_hms_opt(
-        hour,
-        minute,
-        second.min(59),
-    )?;
+    let small = |n: u32| i8::try_from(n).ok();
+    let time = DateTime::new(
+        i16::try_from(f.year?).ok()?,
+        small(f.month?)?,
+        small(f.day?)?,
+        small(hour)?,
+        small(minute)?,
+        small(second.min(59))?,
+        0,
+    )
+    .ok()?;
     let extra = match second {
         0..=59 => 0,
         60 => 1,
@@ -59,8 +65,18 @@ pub fn parse_zoned(text: &str) -> Option<(i64, i64)> {
     Some((seconds(time) + extra - zone * 60, zone))
 }
 
-fn seconds(t: NaiveDateTime) -> i64 {
-    t.and_utc().timestamp()
+/// Seconds since the epoch of `t` read as UTC. Plain arithmetic, as jiff's
+/// timestamps stop short of the last day of year 9999.
+pub(crate) fn seconds(t: DateTime) -> i64 {
+    // Days from 1970-01-01 in the proleptic Gregorian calendar (H. Hinnant).
+    let (m, d) = (i64::from(t.month()), i64::from(t.day()));
+    let y = i64::from(t.year()) - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86400 + i64::from(t.hour()) * 3600 + i64::from(t.minute()) * 60 + i64::from(t.second())
 }
 
 fn without_comments(text: &str) -> String {
@@ -228,6 +244,17 @@ impl Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seconds_cover_the_calendar() {
+        let s = |y, m, d, h| seconds(jiff::civil::date(y, m, d).at(h, 0, 0, 0));
+        assert_eq!(s(1970, 1, 1, 0), 0);
+        assert_eq!(s(1969, 12, 31, 23), -3600);
+        assert_eq!(s(2000, 2, 29, 12), 951_825_600);
+        assert_eq!(s(2026, 12, 24, 0), 1_798_070_400);
+        assert_eq!(s(9999, 12, 31, 23) + 3599, 253_402_300_799);
+        assert_eq!(s(-9999, 1, 1, 0), -377_705_116_800);
+    }
 
     #[test]
     fn hostile_dates_are_harmless() {

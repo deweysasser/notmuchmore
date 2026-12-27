@@ -15,10 +15,10 @@ categories = ["email", "command-line-utilities"]
 description = "A mail indexer compatible with notmuch"
 
 [dependencies]
-chrono = "0.4"
 crossbeam-channel = "0.5"
 flate2 = "1"
 fts5-pretok = { path = "crates/fts5-pretok" }
+jiff = "1.1.1"
 encoding_rs = "0.8"
 mail-parser = { version = "1.0", features = ["full_encoding"] }
 rusqlite = { version = "0.44", features = ["bundled", "functions"] }

@@ -1,7 +1,9 @@
 //! Date expressions in queries: `date:yesterday..`, `date:2w`, `date:7/31` (§8.5).
 
 use crate::error::{Error, Result};
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use jiff::{SignedDuration, Span, ZonedDateTime};
 
 /// Units from small to large. The smallest one mentioned is the span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,7 +105,7 @@ const ZONES: [(&str, i64); 24] = [
 const MAX_BACK: i64 = 1_000_000_000_000;
 
 /// `since..until`, `expr`, and `since..!`: first and last second, inclusive.
-pub fn range(text: &str, now: DateTime<Local>) -> Result<(i64, i64)> {
+pub fn range(text: &str, now: &ZonedDateTime) -> Result<(i64, i64)> {
     let (since, until) = match text.split_once("..") {
         Some((a, "!")) => (a, a),
         Some((a, b)) => (a, b),
@@ -125,7 +127,7 @@ pub fn range(text: &str, now: DateTime<Local>) -> Result<(i64, i64)> {
     Ok((one(since, 0, 1)?, one(until, 1, i64::MAX)?))
 }
 
-fn span(text: &str, now: DateTime<Local>) -> Option<(i64, i64)> {
+fn span(text: &str, now: &ZonedDateTime) -> Option<(i64, i64)> {
     let mut e = Expr::default();
     e.read(&text.to_ascii_lowercase(), text)?;
     e.resolve(now)
@@ -396,14 +398,14 @@ impl Expr {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn resolve(&self, now: DateTime<Local>) -> Option<(i64, i64)> {
+    fn resolve(&self, now: &ZonedDateTime) -> Option<(i64, i64)> {
         if let Some(t) = self.epoch {
             return Some((t, t));
         }
         // Compute in the zone of the expression, as if it were UTC.
         let mut t = match self.zone {
-            Some(z) => now.naive_utc() + TimeDelta::minutes(z),
-            None => now.naive_local(),
+            Some(z) => offset(z)?.to_datetime(now.timestamp()),
+            None => now.datetime(),
         };
         let mut smallest = Unit::Year;
         let mut saw = |u: Unit| smallest = smallest.min(u);
@@ -435,97 +437,117 @@ impl Expr {
             hour = Some(h % 12 + if pm { 12 } else { 0 });
             // `5pm` is an exact time.
             smallest = Unit::Second;
-            if let Some(m) = self.minute {
-                t = t.with_minute(m)?;
-            } else {
-                t = t.with_minute(0)?;
-            }
-            t = t.with_second(self.second.unwrap_or(0))?;
+            t = with_minute(t, self.minute.unwrap_or(0))?;
+            t = with_second(t, self.second.unwrap_or(0))?;
         }
-        let year = i64::from(self.year.unwrap_or(t.year())) - back(Unit::Year)?;
-        let month = i64::from(self.month.unwrap_or(t.month())) - back(Unit::Month)?;
+        let year = self.year.map_or(i64::from(t.year()), i64::from) - back(Unit::Year)?;
+        let month = self.month.map_or(i64::from(t.month()), i64::from) - back(Unit::Month)?;
         // Days that do not exist count on into the next month, unless only
         // the month matters.
         let day = match smallest {
             Unit::Month | Unit::Year => 1,
-            _ => self.day.unwrap_or(t.day()),
+            _ => self.day.map_or(i64::from(t.day()), i64::from),
         };
         let months = year.checked_mul(12)?.checked_add(month - 1)?;
-        let first = NaiveDate::from_ymd_opt(
-            i32::try_from(months.div_euclid(12)).ok()?,
-            months.rem_euclid(12) as u32 + 1,
+        let first = Date::new(
+            i16::try_from(months.div_euclid(12)).ok()?,
+            months.rem_euclid(12) as i8 + 1,
             1,
-        )?;
-        let mut date = first.checked_add_days(Days::new(u64::from(day - 1)))?;
+        )
+        .ok()?;
+        let mut date = add_days(first, day - 1)?;
         if let Some(w) = self.weekday {
             // An explicit date wins over the name of its day.
             if self.day.is_none() {
-                let ago = (date.weekday().num_days_from_sunday() + 6 - w) % 7 + 1;
-                date = date.checked_sub_days(Days::new(u64::from(ago)))?;
+                let sunday = i64::from(date.weekday().to_sunday_zero_offset());
+                date = add_days(date, -((sunday + 6 - i64::from(w)) % 7 + 1))?;
             }
         }
-        let mut t: NaiveDateTime = date.and_time(t.time());
+        let mut t = date.to_datetime(t.time());
         if let Some(h) = hour {
             // 24:00 is the start of the next day.
-            t = date.and_hms_opt(0, 0, 0)?
-                + TimeDelta::hours(i64::from(h))
-                + TimeDelta::minutes(i64::from(t.minute()))
-                + TimeDelta::seconds(i64::from(t.second()));
+            let clock = i64::from(h) * 3600 + i64::from(t.minute()) * 60 + i64::from(t.second());
+            t = date
+                .to_datetime(Time::midnight())
+                .checked_add(SignedDuration::from_secs(clock))
+                .ok()?;
         }
         if let Some(m) = self.minute {
-            t = t.with_minute(m)?;
+            t = with_minute(t, m)?;
         }
         if let Some(s) = self.second {
-            t = t.with_second(s.min(59))?;
+            t = with_second(t, s.min(59))?;
         }
         let days = back(Unit::Week)?
             .checked_mul(7)?
             .checked_add(back(Unit::Day)?)?;
-        t = t.checked_sub_signed(TimeDelta::try_days(days)?)?;
         let secs = back(Unit::Hour)?
             .checked_mul(3600)?
             .checked_add(back(Unit::Minute)?.checked_mul(60)?)?
-            .checked_add(back(Unit::Second)?)?;
-        t = t
-            .checked_sub_signed(TimeDelta::try_seconds(secs)?)?
-            .with_nanosecond(0)?;
-        let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0);
+            .checked_add(back(Unit::Second)?)?
+            .checked_add(days.checked_mul(86400)?)?;
+        t = t.checked_sub(SignedDuration::from_secs(secs)).ok()?;
+        t = t.with().subsec_nanosecond(0).build().ok()?;
         let start = match smallest {
             Unit::Second => t,
-            Unit::Minute => t.with_second(0)?,
-            Unit::Hour => t.with_second(0)?.with_minute(0)?,
-            Unit::Day => midnight(t.date())?,
-            Unit::Week => midnight(
-                t.date()
-                    .checked_sub_days(Days::new(u64::from(t.weekday().num_days_from_sunday())))?,
-            )?,
-            Unit::Month => midnight(t.date().with_day(1)?)?,
-            Unit::Year => midnight(t.date().with_ordinal(1)?)?,
+            Unit::Minute => with_second(t, 0)?,
+            Unit::Hour => with_minute(with_second(t, 0)?, 0)?,
+            Unit::Day => t.date().to_datetime(Time::midnight()),
+            Unit::Week => {
+                let sunday = i64::from(t.date().weekday().to_sunday_zero_offset());
+                add_days(t.date(), -sunday)?.to_datetime(Time::midnight())
+            }
+            Unit::Month => t.date().first_of_month().to_datetime(Time::midnight()),
+            Unit::Year => t.date().first_of_year().to_datetime(Time::midnight()),
         };
-        let next = match smallest {
-            Unit::Second => start + TimeDelta::seconds(1),
-            Unit::Minute => start + TimeDelta::minutes(1),
-            Unit::Hour => start + TimeDelta::hours(1),
-            Unit::Day => start.checked_add_days(Days::new(1))?,
-            Unit::Week => start.checked_add_days(Days::new(7))?,
-            Unit::Month => start.checked_add_months(chrono::Months::new(1))?,
-            Unit::Year => start.checked_add_months(chrono::Months::new(12))?,
+        // The last span of year 9999 ends with the calendar.
+        let Ok(next) = (match smallest {
+            Unit::Second => start.checked_add(SignedDuration::from_secs(1)),
+            Unit::Minute => start.checked_add(SignedDuration::from_mins(1)),
+            Unit::Hour => start.checked_add(SignedDuration::from_hours(1)),
+            Unit::Day => start.checked_add(Span::new().days(1)),
+            Unit::Week => start.checked_add(Span::new().days(7)),
+            Unit::Month => start.checked_add(Span::new().months(1)),
+            Unit::Year => start.checked_add(Span::new().years(1)),
+        }) else {
+            let last = DateTime::MAX.with().subsec_nanosecond(0).build().ok()?;
+            return Some((self.seconds(start)?, self.seconds(last)?));
         };
         Some((self.seconds(start)?, self.seconds(next)? - 1))
     }
 
-    fn seconds(&self, t: NaiveDateTime) -> Option<i64> {
-        if let Some(z) = self.zone {
-            return Some(t.and_utc().timestamp() - z * 60);
-        }
-        // When clocks go forward an hour is missing; count on from before it.
-        let local = |t: NaiveDateTime| {
-            t.and_local_timezone(Local)
-                .earliest()
-                .map(|t| t.timestamp())
+    fn seconds(&self, t: DateTime) -> Option<i64> {
+        let offset = match self.zone {
+            Some(z) => offset(z)?,
+            // As notmuch does: a repeated hour is the second one, and in an
+            // hour that is missing, the clock counts on from before it.
+            None => match TimeZone::system().to_ambiguous_timestamp(t).offset() {
+                AmbiguousOffset::Unambiguous { offset }
+                | AmbiguousOffset::Gap { before: offset, .. }
+                | AmbiguousOffset::Fold { after: offset, .. } => offset,
+            },
         };
-        local(t).or_else(|| Some(local(t - TimeDelta::hours(1))? + 3600))
+        Some(crate::date::seconds(t) - i64::from(offset.seconds()))
     }
+}
+
+/// An offset of `minutes` east of Greenwich.
+fn offset(minutes: i64) -> Option<Offset> {
+    Offset::from_seconds(i32::try_from(minutes.checked_mul(60)?).ok()?).ok()
+}
+
+/// `n` days later, counting each day as it comes (no time zones here).
+fn add_days(d: Date, n: i64) -> Option<Date> {
+    d.checked_add(SignedDuration::from_secs(n.checked_mul(86400)?))
+        .ok()
+}
+
+fn with_minute(t: DateTime, m: u32) -> Option<DateTime> {
+    t.with().minute(i8::try_from(m).ok()?).build().ok()
+}
+
+fn with_second(t: DateTime, s: u32) -> Option<DateTime> {
+    t.with().second(i8::try_from(s).ok()?).build().ok()
 }
 
 /// `+HH:MM`, `+HHMM` or `+HH`, and what follows.
@@ -547,16 +569,19 @@ fn read_zone(text: &str) -> Option<(i64, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::Timestamp;
 
     /// Thu 2026-12-24 03:34:46, wherever the test runs.
     fn at(text: &str) -> Option<(String, String)> {
-        let now = Local.with_ymd_and_hms(2026, 12, 24, 3, 34, 46).unwrap();
+        let now = jiff::civil::date(2026, 12, 24)
+            .at(3, 34, 46, 0)
+            .to_zoned_datetime(TimeZone::system())
+            .unwrap();
         let show = |t: i64| {
-            let t = Local.timestamp_opt(t, 0).unwrap();
-            t.format("%F %T").to_string()
+            let t = ZonedDateTime::new(Timestamp::from_second(t).unwrap(), TimeZone::system());
+            t.strftime("%F %T").to_string()
         };
-        range(text, now).ok().map(|(a, b)| (show(a), show(b)))
+        range(text, &now).ok().map(|(a, b)| (show(a), show(b)))
     }
 
     #[test]
@@ -608,10 +633,11 @@ mod tests {
 
     #[test]
     fn zones_epochs_and_open_ends() {
-        let now = Local::now();
-        let r = |t: &str| range(t, now).unwrap();
+        let now = ZonedDateTime::now();
+        let r = |t: &str| range(t, &now).unwrap();
         assert_eq!(r("2025-02-28_10:00_+0200"), (1_740_729_600, 1_740_729_659));
         assert_eq!(r("2025-02-28_EET"), (1_740_693_600, 1_740_779_999));
+        assert_eq!(r("UTC_9999"), (253_370_764_800, 253_402_300_799));
         assert_eq!(r("@5..@7"), (5, 7));
         assert_eq!(r("@5.."), (5, i64::MAX));
         assert_eq!(r("..@7"), (1, 7));
@@ -647,7 +673,7 @@ mod tests {
             "1/2/3",
             "@99999999999999999999",
         ] {
-            assert!(range(text, Local::now()).is_err(), "{text}");
+            assert!(range(text, &ZonedDateTime::now()).is_err(), "{text}");
         }
     }
 }

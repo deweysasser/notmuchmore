@@ -8,7 +8,7 @@ use crate::reldate;
 use crate::render::{Body, Mail, date_of, text_header};
 use crate::search::{Search, Window};
 use crate::store::{MessageId, files_of, tags_of};
-use chrono::Local;
+use jiff::ZonedDateTime;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::io::Write;
@@ -234,7 +234,7 @@ impl Shower<'_> {
             ("timestamp".into(), Value::Int(item.timestamp)),
             (
                 "date_relative".into(),
-                Value::Str(reldate::format(item.timestamp, &Local::now())),
+                Value::Str(reldate::format(item.timestamp, &ZonedDateTime::now())),
             ),
             ("tags".into(), Value::List(tags)),
             ("duplicate".into(), Value::Int(nth as i64)),
@@ -266,7 +266,7 @@ impl Shower<'_> {
             out,
             "\x0cheader{{\n{} ({}) ({})",
             line(&text_header(&mail.fields(), "From")),
-            reldate::format(item.timestamp, &Local::now()),
+            reldate::format(item.timestamp, &ZonedDateTime::now()),
             line(&self.tags(item)?.join(" "))
         )?;
         mail.headers_text(out)?;
@@ -286,12 +286,12 @@ impl Shower<'_> {
             .into_iter()
             .map(|m| m.address)
             .find(|a| !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || c.is_control()));
-        let date = date_of(&fields).to_utc();
+        let date = date_of(&fields).with_time_zone(jiff::tz::TimeZone::UTC);
         writeln!(
             out,
             "From {} {}",
             sender.as_deref().unwrap_or("MAILER-DAEMON"),
-            date.format("%a %b %e %H:%M:%S %Y")
+            date.strftime("%a %b %e %H:%M:%S %Y")
         )?;
         for line in mail.raw().split_inclusive(|&b| b == b'\n') {
             let after = line.iter().position(|&b| b != b'>').unwrap_or(0);

@@ -5,7 +5,8 @@ use crate::emit::Value;
 use crate::error::{Error, IoContext, Result};
 use crate::header::{self, Fields};
 use crate::message::{self, Address};
-use chrono::{DateTime, FixedOffset, TimeZone};
+use jiff::tz::{Offset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 use mail_parser::{HeaderName, MessagePart, PartKind};
 use std::borrow::Cow;
 use std::io::Write;
@@ -56,19 +57,20 @@ fn unix_lines(text: Cow<'_, str>) -> String {
 }
 
 /// The time of a `Date` header, in the zone it was written in.
-pub fn date_of(fields: &Fields) -> DateTime<FixedOffset> {
-    let zero = || DateTime::UNIX_EPOCH.fixed_offset();
+pub fn date_of(fields: &Fields) -> ZonedDateTime {
+    let zero = || ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC);
     let parse = || {
         let text = String::from_utf8_lossy(fields.first("Date")?);
         let (seconds, zone) = date::parse_zoned(&text)?;
-        let zone = FixedOffset::east_opt(i32::try_from(zone * 60).ok()?)?;
-        zone.timestamp_opt(seconds, 0).single()
+        let zone = Offset::from_seconds(i32::try_from(zone * 60).ok()?).ok()?;
+        let t = Timestamp::from_second(seconds).ok()?;
+        Some(ZonedDateTime::new(t, TimeZone::fixed(zone)))
     };
     parse().unwrap_or_else(zero)
 }
 
-pub fn rfc_date(t: &DateTime<FixedOffset>) -> String {
-    t.format("%a, %d %b %Y %H:%M:%S %z").to_string()
+pub fn rfc_date(t: &ZonedDateTime) -> String {
+    t.strftime("%a, %d %b %Y %H:%M:%S %z").to_string()
 }
 
 /// Writes addresses the way they appear in a header.

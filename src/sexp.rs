@@ -264,7 +264,7 @@ impl Eval<'_> {
                 if head == "lastmod" {
                     return changed(a, b);
                 }
-                let (a, b) = when::range(&format!("{a}..{b}"), self.scope.now)?;
+                let (a, b) = when::range(&format!("{a}..{b}"), &self.scope.now)?;
                 return Ok(Node::Date(a, b));
             }
             _ => {}

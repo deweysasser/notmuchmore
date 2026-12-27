@@ -7,7 +7,7 @@ use crate::reldate;
 use crate::set::Set;
 pub use crate::store::thread_name;
 use crate::store::{FilePath, MessageId, Tag, files_of, tags_of};
-use chrono::Local;
+use jiff::ZonedDateTime;
 use rusqlite::Connection;
 use std::collections::BTreeSet;
 
@@ -418,7 +418,7 @@ impl Slice {
 
 impl Summary {
     pub fn text(&self) -> String {
-        let date = reldate::format(self.timestamp, &Local::now());
+        let date = reldate::format(self.timestamp, &ZonedDateTime::now());
         let files = if self.files == self.total {
             String::new()
         } else {
@@ -446,7 +446,7 @@ impl Summary {
             ("timestamp", Value::Int(self.timestamp)),
             (
                 "date_relative",
-                Value::Str(reldate::format(self.timestamp, &Local::now())),
+                Value::Str(reldate::format(self.timestamp, &ZonedDateTime::now())),
             ),
             ("matched", Value::Int(self.matched as i64)),
             ("total", Value::Int(self.total as i64)),

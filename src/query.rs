@@ -8,7 +8,7 @@ use crate::fields::{self, By, Key, Pattern, Test};
 use crate::set::Set;
 use crate::text::{self, Word};
 use crate::when;
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use rusqlite::{Connection, OptionalExtension, ToSql};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -68,7 +68,7 @@ pub struct Scope {
     pub headers: Vec<String>,
     /// Settings `query.*` and `squery.*`, by full name.
     pub saved: BTreeMap<String, String>,
-    pub now: DateTime<Local>,
+    pub now: ZonedDateTime,
     /// How much has been read while expanding one query.
     pub spent: Cell<usize>,
 }
@@ -90,7 +90,7 @@ impl Default for Scope {
         Scope {
             headers: Vec::new(),
             saved: BTreeMap::new(),
-            now: Local::now(),
+            now: ZonedDateTime::now(),
             spent: Cell::new(0),
         }
     }
@@ -445,7 +445,7 @@ impl Lexer<'_> {
             "path" => path_node(&value),
             "folder" => Node::Folder(value.strip_suffix('/').unwrap_or(&value).to_owned()),
             "date" => {
-                let (a, b) = when::range(&value, self.scope.now)?;
+                let (a, b) = when::range(&value, &self.scope.now)?;
                 Node::Date(a, b)
             }
             "lastmod" => match value.split_once("..") {
