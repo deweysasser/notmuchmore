@@ -15,10 +15,15 @@ Not there:
 
 - Decryption and signature checks. Encrypted parts are shown as encrypted, and
   `--decrypt` and `--verify` have no effect.
-- libnotmuch. Programs that use the library instead of the command (the Python
-  bindings, afew, alot, neomutt) need the real one.
-- `notmuch git`, and other programs that come with notmuch. If they are
-  installed, `notmuchmore git` runs them, but `notmuch-git` uses the library.
+- libnotmuch. Programs that use the library instead of the command need the
+  real one, and they see notmuch's index, not this one: afew, alot, lieer,
+  muchsync, astroid, and the notmuch backends of neomutt, aerc and meli.
+  notmuch-emacs, notmuch-mutt, bower and `notmuch new` hooks use the command
+  and work.
+- Other programs that come with notmuch. If they are installed,
+  `notmuchmore git` runs them. `notmuch-git` works through the command, except
+  that with python3-notmuch2 installed it asks notmuch's own index whether a
+  message exists.
 
 ## Install
 
