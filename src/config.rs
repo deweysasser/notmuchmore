@@ -396,14 +396,13 @@ impl Config {
     /// Every setting as (key, raw value), sorted.
     pub fn all(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        const KEYS: [&str; 15] = [
+        const KEYS: [&str; 14] = [
             "database.autocommit",
             "database.backup_dir",
             "database.hook_dir",
             "database.mail_root",
             "database.path",
             "index.as_text",
-            "index.decrypt",
             "maildir.synchronize_flags",
             "new.ignore",
             "new.tags",

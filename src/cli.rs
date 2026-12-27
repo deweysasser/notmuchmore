@@ -266,7 +266,7 @@ impl Context {
 }
 
 /// The version of notmuch that we follow.
-const NOTMUCH: &str = "0.38.3";
+const NOTMUCH: &str = "0.40";
 
 /// Programs that run `notmuch --version` look for a version of notmuch.
 fn version() -> String {

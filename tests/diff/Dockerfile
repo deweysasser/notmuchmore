@@ -1,6 +1,5 @@
-# notmuch to compare against. ubuntu:24.04 has 0.38.3, the version the spec
-# observed; pass --build-arg BASE=debian:sid for the newest one.
-ARG BASE=ubuntu:24.04
+# notmuch to compare against: debian:forky has 0.40, the version we follow.
+ARG BASE=debian:forky
 FROM ${BASE}
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends notmuch python3 locales \

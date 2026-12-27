@@ -2,7 +2,7 @@
 
 - **Status:** approved 2026-12-23; D1 settled by benchmark the same day
 - **Date:** 2026-12-23
-- **Reference:** notmuch 0.40 documentation (2026-01-31); behavior observed on 0.38.3
+- **Reference:** notmuch 0.40 documentation (2026-01-31); behavior observed on 0.38.3, and the differential tests pass against 0.40
 - **Name:** `notmuchmore`
 
 ## 0. How to read this
@@ -1468,7 +1468,6 @@ checks in §16.1 are the only safety net and cannot be deferred.
 
 | # | Gap | How to close |
 |---|---|---|
-| G1 | Observations are from 0.38.3; the docs are for 0.40. 0.39 and 0.40 changes were taken from release notes | Run the harness against a 0.40 build |
 | G2 | S/MIME, mixed-up MIME repair and nested encryption were read about, not run | Needs keys and samples |
 | G3 | Interruption, upgrade and autocommit behavior: documented only | Crash tests |
 | G4 | Exact `notmuch git` hash layout | Inspect a v1 repository |

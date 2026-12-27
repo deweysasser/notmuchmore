@@ -250,8 +250,6 @@ class Side:
             # DAT-7: long IDs are kept instead of being replaced by a hash.
             long = b"M" * 300 + b"@x"
             out = out.replace(long, b"notmuch-sha1-" + hashlib.sha1(long + b"\0").hexdigest().encode())
-            # Settings with defaults that 0.38 does not list.
-            out = re.sub(rb"^(index\.decrypt=auto|search\.authors(_matched)?_separator=.*)\n", b"", out, flags=re.M)
         out = out.replace(self.root.encode(), b"ROOT").replace(self.home.encode(), b"HOME")
         out = re.sub(rb"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\t\d+", b"UUID\tREV", out)
         seen = {}

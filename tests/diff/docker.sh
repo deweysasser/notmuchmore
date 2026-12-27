@@ -1,14 +1,15 @@
 #!/bin/sh
 # Runs the differential tests against the notmuch of a container, so notmuch
 # need not be installed here. The binary is built here and must run there:
-# the default image has the same glibc as Ubuntu 24.04.
+# the default image, Debian forky with notmuch 0.40, has a newer glibc than
+# Ubuntu 24.04.
 #
 #     tests/diff/docker.sh [--base IMAGE] [run.py arguments]
 #
 # --base debian:sid compares with the newest packaged notmuch.
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
-base=ubuntu:24.04
+base=debian:forky
 if [ "${1:-}" = --base ]; then base=$2; shift 2; fi
 image=notmuchmore-diff:$(echo "$base" | tr ':/' '--')
 

@@ -247,7 +247,7 @@ fn works_under_the_name_of_notmuch() {
         let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
         (out.status.code().unwrap(), text)
     };
-    assert!(run(&["--version"]).1.starts_with("notmuch 0.38"));
+    assert!(run(&["--version"]).1.starts_with("notmuch 0.40"));
     assert!(run(&[]).1.starts_with("There is no database yet."));
     run(&["new"]);
     assert!(run(&[]).1.contains(" 3 messages in 3 files"));

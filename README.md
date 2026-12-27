@@ -8,7 +8,7 @@ It keeps its own index and does not touch notmuch's.
 
 All of notmuch's commands and query terms work, and it can stand in for the
 `notmuch` program: link or copy it to that name. Output is meant to be the same
-as that of 0.38.3, apart from the differences listed in
+as that of 0.40, apart from the differences listed in
 `tests/diff/allowed.json`.
 
 Not there:
@@ -52,7 +52,7 @@ mail files to match tags, so run `new` in the other one afterwards.
 ## Tests
 
     cargo test
-    tests/diff/docker.sh                                    # against notmuch 0.38.3 in docker
+    tests/diff/docker.sh                                    # against notmuch 0.40 in docker
     tests/diff/docker.sh --base debian:sid                  # against the newest packaged notmuch
     NOTMUCH_REF=/usr/bin/notmuch tests/diff/run.py          # small built-in corpus
     NOTMUCH_REF=/usr/bin/notmuch tests/diff/run.py --mail ~/mail --words invoice
