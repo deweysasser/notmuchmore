@@ -18,7 +18,7 @@ A template repository for Rust CLI programs, with batteries included.
 
 It is the Rust counterpart of [golang-program](https://github.com/deweysasser/golang-program): flags,
 environment variables, log layouts, exit codes and the release process match, so deployments
-don't care which language a tool is written in.
+don't care which language a tool is written in. Changes to any of those belong in both.
 
 ## Getting Started
 
