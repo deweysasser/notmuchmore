@@ -43,12 +43,6 @@ impl Otlp {
         let (url, prefix_owned, version) =
             (url.to_string(), prefix.to_string(), version.to_string());
         let provider = tokio::task::spawn_blocking(move || -> anyhow::Result<SdkMeterProvider> {
-            // https uses rustls with ring: aws-lc, reqwest's default, needs a heavier C build
-            // (cmake/NASM on some targets). rustls deprecates ring's provider only for lacking
-            // post-quantum key exchange, which metrics export can do without.
-            // Ignore "already installed".
-            #[allow(deprecated)]
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let exporter = MetricExporter::builder()
                 .with_http()
                 .with_endpoint(url)

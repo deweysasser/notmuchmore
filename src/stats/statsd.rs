@@ -30,10 +30,17 @@ pub(super) struct StatsD {
 
 impl StatsD {
     pub(super) fn start(addr: &str, prefix: &str) -> anyhow::Result<std::sync::Arc<Self>> {
-        let target: SocketAddr = addr
+        // Prefer IPv4 when a name has both (localhost): StatsD daemons commonly bind
+        // 127.0.0.1 or 0.0.0.0, and UDP can't tell us nobody is listening.
+        let resolved: Vec<SocketAddr> = addr
             .to_socket_addrs()
             .with_context(|| format!("statsd: {addr:?} is not a reachable host:port"))?
-            .next()
+            .collect();
+        let target = resolved
+            .iter()
+            .find(|a| a.is_ipv4())
+            .or(resolved.first())
+            .copied()
             .with_context(|| format!("statsd: {addr:?} resolves to no address"))?;
         let local: SocketAddr = if target.is_ipv4() {
             ([0, 0, 0, 0], 0).into()

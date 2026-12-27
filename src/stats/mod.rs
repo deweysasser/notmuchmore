@@ -67,13 +67,30 @@ pub fn since(name: &str, start: Instant, tags: &[Tag]) {
 #[derive(Debug, Clone, Default, Args)]
 #[command(next_help_heading = "Metrics")]
 pub struct StatsArgs {
-    /// Send metrics to this StatsD server over UDP (DogStatsD tags).
-    #[arg(long, env = "STATSD_ADDR", global = true, value_name = "HOST:PORT")]
+    /// Send metrics to StatsD over UDP (DogStatsD tags): to localhost:8125, or
+    /// --statsd=HOST[:PORT]. The env var also takes true/false.
+    #[arg(
+        long,
+        env = "STATSD_ADDR",
+        global = true,
+        value_name = "HOST[:PORT]",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
     pub statsd: Option<String>,
 
-    /// Serve Prometheus metrics on this address (e.g. :9090) at /metrics. For
-    /// long-running programs.
-    #[arg(long, env = "PROMETHEUS_LISTEN", global = true, value_name = "ADDR")]
+    /// Serve Prometheus metrics at /metrics on :9464, or --prometheus=[HOST:]PORT. For
+    /// long-running programs. The env var also takes true/false.
+    #[arg(
+        long,
+        env = "PROMETHEUS_LISTEN",
+        global = true,
+        value_name = "[HOST:]PORT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
     pub prometheus: Option<String>,
 
     /// Export metrics over OTLP/HTTP to this URL (e.g. http://localhost:4318/v1/metrics).
@@ -98,10 +115,65 @@ impl StatsArgs {
         Config {
             prefix: set(&self.stats_prefix).unwrap_or_else(|| program.to_string()),
             version: version.to_string(),
-            statsd: set(&self.statsd),
-            prometheus: set(&self.prometheus),
+            statsd: self
+                .statsd
+                .as_deref()
+                .and_then(|v| switch_addr(v, DEFAULT_STATSD)),
+            prometheus: self
+                .prometheus
+                .as_deref()
+                .and_then(|v| switch_addr(v, DEFAULT_PROMETHEUS)),
             otlp: set(&self.otlp_metrics),
         }
+    }
+}
+
+/// Where `StatsD` daemons and agents (`StatsD`, `DogStatsD`, Telegraf) listen by
+/// default; a bare `--statsd` sends here.
+pub const DEFAULT_STATSD: &str = "localhost:8125";
+
+/// The port of OpenTelemetry's Prometheus exporter, which a bare `--prometheus` serves
+/// on: Prometheus has no default for applications, and its own server uses 9090. All
+/// interfaces, so a Prometheus server elsewhere (or outside a container) can scrape it.
+pub const DEFAULT_PROMETHEUS: &str = ":9464";
+
+/// Turns a backend switch's value into an address:
+/// - empty, false, 0, no, off: off (`None`)
+/// - true, 1, yes, on: `default`
+/// - a port number: `default`'s host with that port
+/// - a host without a port: that host with `default`'s port
+/// - host:port: as is
+///
+/// # Panics
+///
+/// If `default` has no port.
+#[must_use]
+pub fn switch_addr(value: &str, default: &str) -> Option<String> {
+    let v = value.trim();
+    match v.to_ascii_lowercase().as_str() {
+        "" | "false" | "0" | "no" | "off" => return None,
+        "true" | "1" | "yes" | "on" => return Some(default.to_string()),
+        _ => {}
+    }
+    let (default_host, default_port) = default.rsplit_once(':').expect("default has a port");
+    if v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(join_host_port(default_host, v));
+    }
+    let has_port = match v.strip_prefix('[') {
+        Some(rest) => rest.contains("]:"),
+        None => v.matches(':').count() == 1,
+    };
+    if has_port {
+        return Some(v.to_string());
+    }
+    Some(join_host_port(v.trim_matches(['[', ']']), default_port))
+}
+
+fn join_host_port(host: &str, port: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -563,14 +635,63 @@ mod tests {
     #[test]
     fn args_config() {
         let args = StatsArgs {
-            statsd: Some(String::new()), // empty: off
-            prometheus: Some(":9090".into()),
+            statsd: Some("off".into()),
+            prometheus: Some("9100".into()),
             ..StatsArgs::default()
         };
         let c = args.config("prog", "v1");
         assert_eq!(c.prefix, "prog");
         assert_eq!(c.statsd, None);
-        assert_eq!(c.prometheus.as_deref(), Some(":9090"));
+        assert_eq!(c.prometheus.as_deref(), Some(":9100"));
         assert!(c.enabled());
+        assert!(
+            !StatsArgs::default().config("prog", "v1").enabled(),
+            "off unless switched on"
+        );
+    }
+
+    #[test]
+    fn switch_addrs() {
+        for (value, want) in [
+            ("", None),
+            ("false", None),
+            ("OFF", None),
+            ("0", None),
+            ("no", None),
+            ("true", Some(DEFAULT_STATSD)),
+            ("1", Some(DEFAULT_STATSD)),
+            ("Yes", Some(DEFAULT_STATSD)),
+            ("on", Some(DEFAULT_STATSD)),
+            ("8126", Some("localhost:8126")),
+            ("metrics", Some("metrics:8125")),
+            ("metrics:9125", Some("metrics:9125")),
+            ("10.0.0.5", Some("10.0.0.5:8125")),
+            ("::1", Some("[::1]:8125")),
+            ("[::1]", Some("[::1]:8125")),
+            ("[::1]:9125", Some("[::1]:9125")),
+            (" localhost:1 ", Some("localhost:1")),
+        ] {
+            assert_eq!(
+                switch_addr(value, DEFAULT_STATSD).as_deref(),
+                want,
+                "value {value:?}"
+            );
+        }
+        assert_eq!(
+            switch_addr("true", DEFAULT_PROMETHEUS).as_deref(),
+            Some(":9464")
+        );
+        assert_eq!(
+            switch_addr("9100", DEFAULT_PROMETHEUS).as_deref(),
+            Some(":9100")
+        );
+        assert_eq!(
+            switch_addr("127.0.0.1", DEFAULT_PROMETHEUS).as_deref(),
+            Some("127.0.0.1:9464")
+        );
+        assert_eq!(
+            switch_addr("0.0.0.0:8080", DEFAULT_PROMETHEUS).as_deref(),
+            Some("0.0.0.0:8080")
+        );
     }
 }

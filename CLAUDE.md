@@ -42,7 +42,9 @@ cargo test -- logs_are_json          # one test by name
   `App::run` starts them before the command (failure exits 1) and closes them after.
   Backends: statsd.rs (buffered UDP, flush task), prometheus.rs (`prometheus` crate registry, hyper
   HTTP/1 server, label set fixed at first use), otlp.rs (OTel SDK, OTLP/HTTP with blocking reqwest:
-  build and shutdown run in `spawn_blocking`; rustls with the `ring` provider, not aws-lc).
+  build and shutdown run in `spawn_blocking`; rustls with aws-lc-rs for post-quantum key exchange;
+  don't switch to `ring`, which rustls deprecates for lacking it). `switch_addr` gives bare
+  `--statsd`/`--prometheus` their defaults (`localhost:8125`, `:9464`).
 - **io.rs**: `Output` is a cloneable `Arc<Mutex<dyn Write + Send>>` that also implements `MakeWriter`;
   `Io::captured()` for tests.
 - **signals.rs**: first SIGINT/SIGTERM cancels the token and is recorded; a second exits 128+N.

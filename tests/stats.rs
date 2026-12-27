@@ -43,7 +43,7 @@ fn next(socket: &UdpSocket) -> String {
 fn statsd_flag() {
     let (socket, addr) = statsd_server();
     bin()
-        .args(["--statsd", &addr, "hello"])
+        .args([&format!("--statsd={addr}"), "hello"])
         .assert()
         .success()
         .stdout("Hello, world!\n");
@@ -69,8 +69,7 @@ fn start_failure_exits_1_before_the_command() {
         .args([
             "--log-format",
             "json",
-            "--prometheus",
-            &busy.local_addr().unwrap().to_string(),
+            &format!("--prometheus={}", busy.local_addr().unwrap()),
         ])
         .assert()
         .code(1)
@@ -78,8 +77,33 @@ fn start_failure_exits_1_before_the_command() {
         .stderr(predicate::str::contains("Starting metrics failed"));
 
     bin()
-        .args(["--otlp-metrics", "localhost:4318"])
+        .args(["--otlp-metrics=localhost:4318"])
         .assert()
         .code(1)
         .stderr(predicate::str::contains("not an http(s) URL"));
+}
+
+#[test]
+fn bare_switches_use_conventional_addresses() {
+    // A free port for Prometheus via the env var; --statsd bare goes to localhost:8125,
+    // where nothing may listen: UDP sends never fail.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    bin()
+        .args(["--statsd", "-d", "--log-format", "json", "hello"])
+        .env("PROMETHEUS_LISTEN", port.to_string())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(":{port}\"")));
+
+    bin()
+        .args(["--prometheus", "hello"]) // bare: then "hello" is still the command
+        .env("STATSD_ADDR", "false")
+        .args(["--stats-prefix=x"])
+        .assert()
+        .success()
+        .stdout("Hello, world!\n");
 }
