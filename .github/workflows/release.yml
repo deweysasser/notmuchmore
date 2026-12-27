@@ -38,9 +38,14 @@ jobs:
         echo "rc=$rc" >> "$GITHUB_OUTPUT"
         echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+  # Lint, dependency audit and tests on every platform; nothing below runs unless they pass.
+  checks:
+    needs: check-tag
+    uses: ./.github/workflows/checks.yaml
+
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
-    needs: check-tag
+    needs: checks
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -142,7 +147,7 @@ jobs:
     name: Build the docker image
     needs:
       - check-tag
-      - build # tests passed on every platform
+      - build # which needs checks: lint, audit and every platform's tests passed
     permissions:
       contents: read
       packages: write # push to ghcr.io
