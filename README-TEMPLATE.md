@@ -16,9 +16,11 @@ A template repository for Rust CLI programs, with batteries included.
 - **Releases**: static Linux (musl), macOS and Windows binaries for amd64 and arm64, a changelog, and a
   distroless container image on ghcr.io
 
-It is the Rust counterpart of [golang-program](https://github.com/deweysasser/golang-program): flags,
-environment variables, log layouts, exit codes and the release process match, so deployments
-don't care which language a tool is written in. Changes to any of those belong in both.
+It is the Rust counterpart of [golang-program](https://github.com/deweysasser/golang-program). The two
+have the same logging flags and environment variables, `--log-target` layouts, exit codes and release
+process, so deployments configure them the same way. Rust additions: `--log-level` also accepts
+tracing directives and falls back to `RUST_LOG`, and JSON logs carry the emitting module (the
+**Module** column below). Keep shared behavior in step: a change to it belongs in both.
 
 ## Getting Started
 
