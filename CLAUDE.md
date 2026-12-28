@@ -36,12 +36,23 @@ cargo test -- logs_are_json          # one test by name
   mapping, extra fields); `JsonFormat` is a custom `FormatEvent` writing flat JSON with
   `serde_json` (`preserve_order`), merging span fields recorded by `JsonFields`.
   Console format is tracing-subscriber's default formatter.
+- **stats/**: `StatsArgs` (`--statsd`, `--prometheus`, `--otlp-metrics`, `--stats-prefix`, each with
+  an env var). `count`/`gauge`/`observe`/`since` fan out to the current backends in a process-wide
+  `RwLock` (none = no-op). `start(&Config)` enables all or none; `Running::close` resets and flushes.
+  `App::run` starts them before the command (failure exits 1) and closes them after.
+  Backends: statsd.rs (buffered UDP, flush task), prometheus.rs (`prometheus` crate registry, hyper
+  HTTP/1 server, label set fixed at first use), otlp.rs (OTel SDK, OTLP/HTTP with blocking reqwest:
+  build and shutdown run in `spawn_blocking`; rustls with aws-lc-rs for post-quantum key exchange;
+  don't switch to `ring`, which rustls deprecates for lacking it). `switch_addr` gives bare
+  `--statsd`/`--prometheus` their defaults (`localhost:8125`, `:9464`).
 - **io.rs**: `Output` is a cloneable `Arc<Mutex<dyn Write + Send>>` that also implements `MakeWriter`;
   `Io::captured()` for tests.
 - **signals.rs**: first SIGINT/SIGTERM cancels the token and is recorded; a second exits 128+N.
   `exit_status` maps a failing command to 128+N.
 
 Logs go to stderr, program output to stdout. No global logging state is mutated except in main.rs.
+The metrics backends are process-wide; unit tests in `stats` serialize on a lock, and CLI metrics
+tests (`tests/stats.rs`) run the binary.
 
 ## Testing
 
