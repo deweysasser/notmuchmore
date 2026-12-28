@@ -192,7 +192,7 @@ Three GitHub Actions workflows. **Nothing is published (images, release binaries
 the dependency audit and the tests on Linux, macOS and Windows pass.** Actions are pinned by commit
 SHA, downloaded tools are verified by checksum, and each job's token has only the permissions it needs.
 
-- **Checks** (`checks.yaml`, on pull requests, called by Build and Release, or on demand): `make vet` (rustfmt,
+- **Checks** (`checks.yaml`, on pull requests from forks, called by Build and Release, or on demand): `make vet` (rustfmt,
   clippy) and a build; cargo-deny; `cargo test` on Linux, macOS and Windows.
 - **Build** (`build.yaml`, every push): Checks, then build and push a container image tagged
   `branch-<name>`, so branch builds can't overwrite release tags.
