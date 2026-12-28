@@ -50,8 +50,8 @@ impl Otlp {
                 .context("otlp")?;
             let mut resource =
                 Resource::builder().with_attribute(KeyValue::new("service.version", version));
-            // The environment (OTEL_SERVICE_NAME) wins, as in the Go template.
-            if std::env::var_os("OTEL_SERVICE_NAME").is_none() && !prefix_owned.is_empty() {
+            // A name from the environment wins, as in the Go template.
+            if !env_names_service() && !prefix_owned.is_empty() {
                 resource = resource.with_service_name(prefix_owned);
             }
             Ok(SdkMeterProvider::builder()
@@ -126,4 +126,33 @@ fn attributes(tags: &[Tag]) -> Vec<KeyValue> {
     tags.iter()
         .map(|(k, v)| KeyValue::new((*k).to_string(), (*v).to_string()))
         .collect()
+}
+
+/// Whether `OTEL_SERVICE_NAME` or `OTEL_RESOURCE_ATTRIBUTES` sets `service.name`.
+fn env_names_service() -> bool {
+    std::env::var_os("OTEL_SERVICE_NAME").is_some()
+        || std::env::var("OTEL_RESOURCE_ATTRIBUTES").is_ok_and(|a| names_service(&a))
+}
+
+/// Whether resource attributes (`k=v,k=v`) include `service.name`.
+fn names_service(attributes: &str) -> bool {
+    attributes
+        .split(',')
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, _)| k.trim() == "service.name")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_service;
+
+    #[test]
+    fn resource_attributes_naming_the_service() {
+        assert!(names_service("service.name=api"));
+        assert!(names_service(
+            "deployment.environment=prod, service.name = api"
+        ));
+        assert!(!names_service("service.namespace=shop,service.version=1"));
+        assert!(!names_service(""));
+    }
 }
