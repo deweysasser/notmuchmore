@@ -190,16 +190,19 @@ in `Cargo.toml` is used.
 
 ## CI/CD and Releases
 
-Three GitHub Actions workflows. Actions are pinned by commit SHA, downloaded tools are verified
-by checksum, and each job's token has only the permissions it needs.
+Three GitHub Actions workflows. **Nothing is published (images, release binaries) unless lint,
+the dependency audit and the tests on Linux, macOS and Windows pass.** Actions are pinned by commit
+SHA, downloaded tools are verified by checksum, and each job's token has only the permissions it needs.
 
-- **Build** (`build.yaml`, every push): lint, test and build; cargo-deny; then build and push a
-  container image tagged `branch-<name>`, so branch builds can't overwrite release tags.
-- **Test on all platforms** (`test-multiplatform.yaml`, pull requests): `cargo test` on Linux, macOS and Windows.
-- **Release** (`release.yml`, `v*` tags): a first job rejects tags that aren't versions; then binaries for linux/darwin/windows × amd64/arm64 (Linux
-  binaries are static musl builds), zipped; a changelog of the tagged version from Conventional
-  Commits; a GitHub Release (a draft for `-rc.` tags); and, after every platform's tests pass,
-  container images tagged with the version and, for non-prerelease tags, `latest` and `stable`.
+- **Checks** (`checks.yaml`, on pull requests from forks, called by Build and Release, or on demand): `make vet` (rustfmt,
+  clippy) and a build; cargo-deny; `cargo test` on Linux, macOS and Windows.
+- **Build** (`build.yaml`, every push): Checks, then build and push a container image tagged
+  `branch-<name>`, so branch builds can't overwrite release tags.
+- **Release** (`release.yml`, `v*` tags): a first job rejects tags that aren't versions; then Checks;
+  then binaries for linux/darwin/windows × amd64/arm64, each tested on its own runner before it is
+  built (Linux binaries are static musl builds), zipped; a changelog of the tagged version from
+  Conventional Commits; a GitHub Release (a draft for `-rc.` tags); and container images tagged with
+  the version and, for non-prerelease tags, `latest` and `stable`.
 
 The arm64 Linux and Windows builds use GitHub's arm64 runners, which are free for public repositories.
 
