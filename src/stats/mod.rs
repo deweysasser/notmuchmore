@@ -228,6 +228,8 @@ pub struct Running {
     statsd: Option<Arc<statsd::StatsD>>,
     prometheus: Option<Arc<prometheus::Prometheus>>,
     otlp: Option<Arc<otlp::Otlp>>,
+    /// What [`start`] made current, to clear only if still current.
+    sinks: Sinks,
 }
 
 /// Enables the backends `config` names and makes them current. Fails, enabling
@@ -242,6 +244,7 @@ pub async fn start(config: &Config) -> anyhow::Result<Running> {
         statsd: None,
         prometheus: None,
         otlp: None,
+        sinks: Sinks::default(),
     };
     let result: anyhow::Result<()> = async {
         if let Some(addr) = &config.statsd {
@@ -275,7 +278,8 @@ pub async fn start(config: &Config) -> anyhow::Result<Running> {
     if let Some(s) = &running.otlp {
         sinks.push(s.clone());
     }
-    set_current(Some(Arc::new(sinks)));
+    running.sinks = Arc::new(sinks);
+    set_current(Some(running.sinks.clone()));
     Ok(running)
 }
 
@@ -286,14 +290,22 @@ impl Running {
         self.prometheus.as_ref().map(|p| p.addr())
     }
 
-    /// Stops recording, flushes buffered measurements (`StatsD`, OTLP) and stops the
+    /// Stops recording (unless a later [`start`] replaced these backends), flushes buffered measurements (`StatsD`, OTLP) and stops the
     /// Prometheus server, waiting at most `timeout` for flushing.
     ///
     /// # Errors
     ///
     /// Returns an error if OTLP could not flush in time or the collector refused it.
     pub async fn close(self, timeout: Duration) -> anyhow::Result<()> {
-        set_current(None);
+        {
+            let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
+            if current
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &self.sinks))
+            {
+                *current = None;
+            }
+        }
         self.stop(timeout).await
     }
 
@@ -457,6 +469,45 @@ mod tests {
                 "app.job.duration:0.25|h|#queue:fast",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn statsd_drops_line_too_long_for_a_packet() {
+        let _lock = LOCK.lock().await;
+        let (socket, addr) = statsd_server();
+        let running = start(&Config {
+            statsd: Some(addr),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        count(&"x".repeat(statsd::MAX_PACKET), 1, &[]);
+        count("short", 1, &[]);
+        running.close(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(lines(&socket, 1), ["short:1|c"]);
+    }
+
+    #[tokio::test]
+    async fn close_leaves_a_newer_start_current() {
+        let _lock = LOCK.lock().await;
+        let (socket, addr) = statsd_server();
+        let old = start(&Config {
+            prometheus: Some("127.0.0.1:0".into()),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let running = start(&Config {
+            statsd: Some(addr),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        old.close(Duration::from_secs(5)).await.unwrap();
+        count("after", 1, &[]);
+        running.close(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(lines(&socket, 1), ["after:1|c"]);
+        assert!(current().is_empty());
     }
 
     #[tokio::test]

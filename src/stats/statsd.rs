@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Sink, Tag, join};
 
 /// Keeps a packet within a typical Ethernet MTU.
-const MAX_PACKET: usize = 1432;
+pub(super) const MAX_PACKET: usize = 1432;
 /// Bounds how long a measurement waits in the buffer.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -26,6 +27,8 @@ pub(super) struct StatsD {
     buf: Mutex<Vec<u8>>,
     cancel: CancellationToken,
     flusher: Mutex<Option<JoinHandle<()>>>,
+    /// A too-long line was dropped and reported.
+    warned_long: AtomicBool,
 }
 
 impl StatsD {
@@ -57,6 +60,7 @@ impl StatsD {
             buf: Mutex::new(Vec::with_capacity(MAX_PACKET)),
             cancel: CancellationToken::new(),
             flusher: Mutex::new(None),
+            warned_long: AtomicBool::new(false),
         });
         let weak = std::sync::Arc::downgrade(&s);
         let cancel = s.cancel.clone();
@@ -86,6 +90,18 @@ impl StatsD {
             line.push_str(&escape(v));
         }
 
+        // A packet can only be split between lines, so a line that can't fit in one is
+        // dropped rather than sent as a datagram the network may refuse.
+        if line.len() > MAX_PACKET {
+            if !self.warned_long.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    metric = %name.chars().take(64).collect::<String>(),
+                    bytes = line.len(),
+                    "Dropping StatsD measurement too long for one packet"
+                );
+            }
+            return;
+        }
         let mut buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         if !buf.is_empty() && buf.len() + 1 + line.len() > MAX_PACKET {
             self.send(&mut buf);
