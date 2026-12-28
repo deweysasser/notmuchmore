@@ -50,6 +50,33 @@ be in `notmuchmore.db-wal`, so copy both files or, better, use `dump`. If
 `maildir.synchronize_flags` is on, as it is by default, both programs rename
 mail files to match tags, so run `new` in the other one afterwards.
 
+## Metrics
+
+Each command can report metrics to StatsD and OpenTelemetry (OTLP), with the
+template's `stats` module (see `README-TEMPLATE.md`, Metrics). The template's
+Prometheus endpoint is left out: a command doesn't live long enough to be scraped.
+Both are off unless switched on, by an option before the command or its
+environment variable (the option wins):
+
+| Option | Environment | |
+|---|---|---|
+| `--statsd[=HOST[:PORT]]` | `STATSD_ADDR` | StatsD over UDP, DogStatsD tags; default `localhost:8125` |
+| `--otlp-metrics=URL` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTLP/HTTP, e.g. `http://localhost:4318/v1/metrics` |
+| `--stats-prefix=PREFIX` | `STATS_PREFIX` | Prefix for every name; default `notmuchmore` |
+
+The environment variables also take `true`/`false`, so setting `STATSD_ADDR=true`
+once reports every run, including those made by a mail client. Metrics:
+
+- `command.duration` (histogram, seconds), tagged `command` (`new`, `search`, …)
+  and `status` (`ok`, or `error` for any exit but 0).
+- `new.files` (counter), tagged `change`: `processed`, `added`, `removed`,
+  `renamed`, `errors`, as in `new`'s report.
+
+If a backend can't start (a malformed URL, a StatsD host that doesn't resolve) the
+command doesn't run, and the exit code is 1; `insert` exits 75 instead, so the mail
+server tries again later. Measurements are flushed before the program exits, waiting
+at most 5 seconds for an OTLP collector.
+
 ## Building and releases
 
 The build, CI and release come from the

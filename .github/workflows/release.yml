@@ -27,7 +27,7 @@ jobs:
       env:
         REF_NAME: ${{ github.ref_name }}
       run: |
-        if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+        if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
           echo "::error::tag '$REF_NAME' is not a version like v1.2.3 or v1.2.3-rc.1"
           exit 1
         fi
@@ -38,9 +38,14 @@ jobs:
         echo "rc=$rc" >> "$GITHUB_OUTPUT"
         echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+  # Lint, dependency audit and tests on every platform; nothing below runs unless they pass.
+  checks:
+    needs: check-tag
+    uses: ./.github/workflows/checks.yaml
+
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
-    needs: check-tag
+    needs: checks
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -133,14 +138,14 @@ jobs:
         files: ./artifacts/*
         body_path: ./CHANGELOG.md
         draft: ${{ needs.check-tag.outputs.rc == 'true' }}
-        prerelease: ${{ needs.check-tag.outputs.rc == 'true' }}
+        prerelease: ${{ needs.check-tag.outputs.prerelease == 'true' }}
 
   docker-build:
     runs-on: ubuntu-latest
     name: Build the docker image
     needs:
       - check-tag
-      - build # tests passed on every platform
+      - build # which needs checks: lint, audit and every platform's tests passed
     permissions:
       contents: read
       packages: write # push to ghcr.io

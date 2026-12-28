@@ -857,6 +857,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "APFS refuses names that aren't UTF-8")]
     fn non_utf8_name() {
         let mut m = Mail::new();
         let name = OsStr::from_bytes(b"in/cur/\xff\n1:2,S");

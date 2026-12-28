@@ -16,6 +16,7 @@ use notmuchmore::search::{Exclude, Search, Window, thread_name};
 use notmuchmore::setup;
 use notmuchmore::sexp;
 use notmuchmore::show::{self, Shower};
+use notmuchmore::stats;
 use notmuchmore::store::{self, FilePath, Store};
 use notmuchmore::tagop::{self, Change, TagOp};
 use std::ffi::{OsStr, OsString};
@@ -46,7 +47,13 @@ Commands:
 
 Other names run the program notmuch-<command>, if there is one.
 
-The options are those of notmuch.";
+The options are those of notmuch.
+
+Metrics, before the command, each off unless set (see README.md):
+  --statsd[=HOST[:PORT]]      StatsD over UDP; bare: localhost:8125
+  --otlp-metrics=URL          OTLP/HTTP
+  --stats-prefix=PREFIX       name prefix; default: notmuchmore
+or STATSD_ADDR, OTEL_EXPORTER_OTLP_METRICS_ENDPOINT, STATS_PREFIX.";
 
 /// Values of `--decrypt` in any command.
 const DECRYPT: [&str; 5] = ["false", "auto", "true", "stash", "nostash"];
@@ -56,6 +63,16 @@ struct Options {
     values: Vec<(String, OsString)>,
     rest: Vec<OsString>,
 }
+
+/// Options whose value, if any, must follow `=`: alone they mean "on".
+const SWITCHES: &[&str] = &["statsd"];
+
+/// Metrics options, which go before the command, and their environment variables.
+const STATS: [(&str, &str); 3] = [
+    ("statsd", "STATSD_ADDR"),
+    ("otlp-metrics", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+    ("stats-prefix", "STATS_PREFIX"),
+];
 
 impl Options {
     /// Reads `--name=value`, `--name:value`, `--name value`, `--flag`,
@@ -85,7 +102,7 @@ impl Options {
                         .as_slice()
                         .first()
                         .is_some_and(|a| DECRYPT.iter().any(|d| a == d));
-                let value = if alone {
+                let value = if alone || (SWITCHES.contains(&name.as_str()) && given.is_none()) {
                     Some("true".into())
                 } else {
                     given.or_else(|| args.next().cloned())
@@ -311,7 +328,8 @@ fn run_external(command: &OsStr, args: &[OsString], config: Option<&OsStr>) -> E
 const TRY_LATER: u8 = 75;
 
 pub fn run(args: &[OsString]) -> Result<u8> {
-    let global = Options::parse(args, &["config", "uuid"], &["help", "version"])?;
+    let takes = [&["config", "uuid"][..], &STATS.map(|(o, _)| o)].concat();
+    let global = Options::parse(args, &takes, &["help", "version"])?;
     if global.flag("version", false) {
         println!("{}", version());
         return Ok(0);
@@ -353,7 +371,84 @@ pub fn run(args: &[OsString]) -> Result<u8> {
         uuid: global.text("uuid"),
         sexp: false,
     };
-    run(&mut ctx, args)
+    let command = name.to_string_lossy();
+    let metrics = match Metrics::start(&global) {
+        Ok(Some(metrics)) => metrics,
+        Ok(None) => return run(&mut ctx, args),
+        // Not the message's fault: have the mail server try again.
+        Err(e) if name == "insert" => {
+            eprintln!("{e}");
+            return Ok(TRY_LATER);
+        }
+        Err(e) => return Err(e),
+    };
+    let start = Instant::now();
+    let result = run(&mut ctx, args);
+    let status = if matches!(result, Ok(0)) {
+        "ok"
+    } else {
+        "error"
+    };
+    stats::since(
+        "command.duration",
+        start,
+        &[("command", &command), ("status", status)],
+    );
+    metrics.close();
+    result
+}
+
+/// How long exiting waits to flush metrics.
+const STATS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The metrics backends that are on, and the runtime their tasks run on while the
+/// command runs on this thread.
+struct Metrics {
+    runtime: tokio::runtime::Runtime,
+    running: stats::Running,
+}
+
+impl Metrics {
+    /// Starts the backends the options or their environment variables name; `None`
+    /// if there are none, in which case nothing is started at all.
+    fn start(global: &Options) -> Result<Option<Metrics>> {
+        let value =
+            |(option, var): (&str, &str)| global.text(option).or_else(|| std::env::var(var).ok());
+        let args = stats::StatsArgs {
+            statsd: value(STATS[0]),
+            otlp_metrics: value(STATS[1]),
+            stats_prefix: value(STATS[2]),
+        };
+        let config = args.config(env!("CARGO_PKG_NAME"), env!("APP_VERSION"));
+        if !config.enabled() {
+            return Ok(None);
+        }
+        // The backends report through `tracing`; nothing else in the program does.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(io::stderr)
+            .with_ansi(io::stderr().is_terminal())
+            .with_max_level(tracing::Level::WARN)
+            .try_init();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Io("metrics runtime".into(), e))?;
+        let running = runtime
+            .block_on(stats::start(&config))
+            .map_err(|e| Error::msg(format!("Error: starting metrics: {e:#}")))?;
+        Ok(Some(Metrics { runtime, running }))
+    }
+
+    /// Flushes what is buffered and stops the backends.
+    fn close(self) {
+        if let Err(e) = self
+            .runtime
+            .block_on(self.running.close(STATS_FLUSH_TIMEOUT))
+        {
+            eprintln!("Warning: flushing metrics: {e:#}");
+        }
+    }
 }
 
 /// Runs `f` on buffered standard output. A reader that goes away, such as
@@ -600,6 +695,15 @@ fn cmd_new(ctx: &mut Context, args: &[OsString]) -> Result<u8> {
     };
     let start = Instant::now();
     let report = new::run(&mut ctx.config, ctx.config_path.as_deref(), &options)?;
+    for (change, n) in [
+        ("processed", report.processed),
+        ("added", report.added),
+        ("removed", report.removed),
+        ("renamed", report.renamed),
+        ("errors", report.errors),
+    ] {
+        stats::count("new.files", n as u64, &[("change", change)]);
+    }
     if !options.quiet {
         print_report(&report, start.elapsed());
     }
