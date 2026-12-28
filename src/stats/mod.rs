@@ -1,4 +1,7 @@
-//! Metrics, sent to any combination of `StatsD`, Prometheus and OpenTelemetry (OTLP).
+//! Metrics, sent to `StatsD`, OpenTelemetry (OTLP), or both.
+//!
+//! notmuchmore leaves out the template's Prometheus backend: a server that lives only as
+//! long as one command can't be scraped, and concurrent runs would fight for its port.
 //!
 //! Instrument code with the module functions:
 //!
@@ -11,23 +14,20 @@
 //! stats::since("job.duration", started, &[]);
 //! ```
 //!
-//! Nothing is sent, and no port is opened, until [`start`] enables a backend; until then
+//! Nothing is sent until [`start`] enables a backend; until then
 //! (and after [`Running::close`]) the functions do nothing. Every enabled backend gets
 //! every measurement.
 //!
-//! Names are dot-separated (`jobs.done`) and get the configured prefix. Each backend
-//! adapts them: Prometheus replaces characters it doesn't allow with `_` and adds
-//! `_total` to counters. Durations are in seconds.
+//! Names are dot-separated (`jobs.done`) and get the configured prefix. Durations are
+//! in seconds.
 
 mod otlp;
-mod prometheus;
 mod statsd;
 
-use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-/// A dimension of a measurement: a Prometheus label, an `OTel` attribute, a `DogStatsD`
+/// A dimension of a measurement: an `OTel` attribute, a `DogStatsD`
 /// tag. Keep values low-cardinality: each distinct value is a new series.
 pub type Tag<'a> = (&'a str, &'a str);
 
@@ -65,8 +65,6 @@ pub fn since(name: &str, start: Instant, tags: &[Tag]) {
 pub struct StatsArgs {
     /// `--statsd[=HOST[:PORT]]`, `STATSD_ADDR`: a switch value (see [`switch_addr`]).
     pub statsd: Option<String>,
-    /// `--prometheus[=[HOST:]PORT]`, `PROMETHEUS_LISTEN`: a switch value.
-    pub prometheus: Option<String>,
     /// `--otlp-metrics=URL`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
     pub otlp_metrics: Option<String>,
     /// `--stats-prefix=PREFIX`, `STATS_PREFIX` (default: the program name).
@@ -85,10 +83,6 @@ impl StatsArgs {
                 .statsd
                 .as_deref()
                 .and_then(|v| switch_addr(v, DEFAULT_STATSD)),
-            prometheus: self
-                .prometheus
-                .as_deref()
-                .and_then(|v| switch_addr(v, DEFAULT_PROMETHEUS)),
             otlp: set(&self.otlp_metrics),
         }
     }
@@ -97,11 +91,6 @@ impl StatsArgs {
 /// Where `StatsD` daemons and agents (`StatsD`, `DogStatsD`, Telegraf) listen by
 /// default; a bare `--statsd` sends here.
 pub const DEFAULT_STATSD: &str = "localhost:8125";
-
-/// The port of OpenTelemetry's Prometheus exporter, which a bare `--prometheus` serves
-/// on: Prometheus has no default for applications, and its own server uses 9090. All
-/// interfaces, so a Prometheus server elsewhere (or outside a container) can scrape it.
-pub const DEFAULT_PROMETHEUS: &str = ":9464";
 
 /// Turns a backend switch's value into an address:
 /// - empty, false, 0, no, off: off (`None`)
@@ -146,14 +135,12 @@ fn join_host_port(host: &str, port: &str) -> String {
 /// Which backends to enable.
 #[derive(Debug, Clone, Default)]
 pub struct Config {
-    /// Prepended to every name, with a `.` (or `_` for Prometheus).
+    /// Prepended to every name, with a `.`.
     pub prefix: String,
     /// Reported to OTLP as `service.version`.
     pub version: String,
     /// `host:port` to send `StatsD` (`DogStatsD` tags) to over UDP.
     pub statsd: Option<String>,
-    /// Address to serve `/metrics` on, such as `:9090`.
-    pub prometheus: Option<String>,
     /// OTLP/HTTP metrics URL, such as `http://collector:4318/v1/metrics`.
     pub otlp: Option<String>,
 }
@@ -162,7 +149,7 @@ impl Config {
     /// Whether any backend is on.
     #[must_use]
     pub fn enabled(&self) -> bool {
-        self.statsd.is_some() || self.prometheus.is_some() || self.otlp.is_some()
+        self.statsd.is_some() || self.otlp.is_some()
     }
 }
 
@@ -192,14 +179,13 @@ fn set_current(sinks: Option<Sinks>) {
 /// The backends [`start`] enabled.
 pub struct Running {
     statsd: Option<Arc<statsd::StatsD>>,
-    prometheus: Option<Arc<prometheus::Prometheus>>,
     otlp: Option<Arc<otlp::Otlp>>,
     /// What [`start`] made current, to clear only if still current.
     sinks: Sinks,
 }
 
 /// Enables the backends `config` names and makes them current. Fails, enabling
-/// nothing, if any can't start: for example when the Prometheus address is in use.
+/// nothing, if any can't start: for example when the OTLP URL is malformed.
 /// Call [`Running::close`] before exiting, to flush what is buffered.
 ///
 /// # Errors
@@ -208,18 +194,12 @@ pub struct Running {
 pub async fn start(config: &Config) -> anyhow::Result<Running> {
     let mut running = Running {
         statsd: None,
-        prometheus: None,
         otlp: None,
         sinks: Sinks::default(),
     };
     let result: anyhow::Result<()> = async {
         if let Some(addr) = &config.statsd {
             running.statsd = Some(statsd::StatsD::start(addr, &config.prefix)?);
-        }
-        if let Some(addr) = &config.prometheus {
-            running.prometheus = Some(Arc::new(
-                prometheus::Prometheus::start(addr, &config.prefix).await?,
-            ));
         }
         if let Some(url) = &config.otlp {
             running.otlp = Some(Arc::new(
@@ -238,9 +218,6 @@ pub async fn start(config: &Config) -> anyhow::Result<Running> {
     if let Some(s) = &running.statsd {
         sinks.push(s.clone());
     }
-    if let Some(s) = &running.prometheus {
-        sinks.push(s.clone());
-    }
     if let Some(s) = &running.otlp {
         sinks.push(s.clone());
     }
@@ -250,14 +227,8 @@ pub async fn start(config: &Config) -> anyhow::Result<Running> {
 }
 
 impl Running {
-    /// The address `/metrics` is served on, if Prometheus is on.
-    #[must_use]
-    pub fn prometheus_addr(&self) -> Option<SocketAddr> {
-        self.prometheus.as_ref().map(|p| p.addr())
-    }
-
-    /// Stops recording (unless a later [`start`] replaced these backends), flushes buffered measurements (`StatsD`, OTLP) and stops the
-    /// Prometheus server, waiting at most `timeout` for flushing.
+    /// Stops recording (unless a later [`start`] replaced these backends), flushes buffered measurements,
+    /// waiting at most `timeout` for flushing.
     ///
     /// # Errors
     ///
@@ -278,9 +249,6 @@ impl Running {
     async fn stop(&self, timeout: Duration) -> anyhow::Result<()> {
         if let Some(s) = &self.statsd {
             s.close().await;
-        }
-        if let Some(p) = &self.prometheus {
-            p.close().await;
         }
         if let Some(o) = &self.otlp {
             o.close(timeout).await?;
@@ -306,7 +274,7 @@ mod tests {
     use std::sync::Mutex;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
 
     use super::*;
 
@@ -379,18 +347,6 @@ mod tests {
         (url, received)
     }
 
-    async fn scrape(addr: SocketAddr) -> String {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(b"GET /metrics HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        response
-    }
-
     fn record() {
         count("jobs.done", 2, &[("queue", "fast")]);
         gauge("queue.depth", 7.0, &[]);
@@ -457,8 +413,9 @@ mod tests {
     async fn close_leaves_a_newer_start_current() {
         let _lock = LOCK.lock().await;
         let (socket, addr) = statsd_server();
+        let (_old_socket, old_addr) = statsd_server();
         let old = start(&Config {
-            prometheus: Some("127.0.0.1:0".into()),
+            statsd: Some(old_addr),
             ..Config::default()
         })
         .await
@@ -498,60 +455,6 @@ mod tests {
         assert_eq!(statsd::escape("a:b|c@d#e,f g"), "a_b_c_d_e_f_g");
     }
 
-    #[tokio::test]
-    async fn prometheus() {
-        let _lock = LOCK.lock().await;
-        let running = start(&Config {
-            prefix: "my-app".into(),
-            prometheus: Some("127.0.0.1:0".into()),
-            ..Config::default()
-        })
-        .await
-        .unwrap();
-        record();
-        let body = scrape(running.prometheus_addr().unwrap()).await;
-        running.close(Duration::from_secs(5)).await.unwrap();
-        for want in [
-            r#"my_app_jobs_done_total{queue="fast"} 2"#,
-            "my_app_queue_depth 7",
-            "my_app_balance -3",
-            r#"my_app_job_duration_count{queue="fast"} 1"#,
-            r#"my_app_job_duration_sum{queue="fast"} 0.25"#,
-        ] {
-            assert!(body.contains(want), "missing {want:?} in\n{body}");
-        }
-    }
-
-    #[tokio::test]
-    async fn prometheus_drops_mismatched_use() {
-        let _lock = LOCK.lock().await;
-        let running = start(&Config {
-            prometheus: Some("127.0.0.1:0".into()),
-            ..Config::default()
-        })
-        .await
-        .unwrap();
-        count("hits", 1, &[("path", "/")]);
-        count("hits", 1, &[]); // other tag keys: dropped
-        gauge("hits", 5.0, &[]); // "hits" is a gauge, "hits_total" a counter: both fine
-        observe("hits", 1.0, &[("path", "/")]); // same name as the gauge: dropped
-        let body = scrape(running.prometheus_addr().unwrap()).await;
-        running.close(Duration::from_secs(5)).await.unwrap();
-        assert!(body.contains(r#"hits_total{path="/"} 1"#), "{body}");
-        assert!(body.contains("\nhits 5"), "{body}");
-        assert!(!body.contains("hits_bucket"), "{body}");
-    }
-
-    #[test]
-    fn prom_names() {
-        assert_eq!(
-            prometheus::prom_name("my-app.jobs.done"),
-            "my_app_jobs_done"
-        );
-        assert_eq!(prometheus::prom_name("9lives"), "_9lives");
-        assert_eq!(prometheus::prom_name("a:b c"), "a:b_c");
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn otlp_flushes_on_close() {
         let _lock = LOCK.lock().await;
@@ -585,18 +488,12 @@ mod tests {
         let (url, received) = otlp_collector().await;
         let running = start(&Config {
             statsd: Some(statsd_addr),
-            prometheus: Some("127.0.0.1:0".into()),
             otlp: Some(url),
             ..config()
         })
         .await
         .unwrap();
         count("jobs.done", 1, &[]);
-        assert!(
-            scrape(running.prometheus_addr().unwrap())
-                .await
-                .contains("app_jobs_done_total 1")
-        );
         running.close(Duration::from_secs(5)).await.unwrap();
 
         assert_eq!(lines(&socket, 1), ["app.jobs.done:1|c"]);
@@ -607,18 +504,17 @@ mod tests {
     #[tokio::test]
     async fn start_failure_enables_nothing() {
         let _lock = LOCK.lock().await;
-        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_socket, statsd_addr) = statsd_server();
 
         let err = start(&Config {
             statsd: Some(statsd_addr),
-            prometheus: Some(busy.local_addr().unwrap().to_string()),
+            otlp: Some("://bad".into()),
             ..Config::default()
         })
         .await
         .err()
         .unwrap();
-        assert!(format!("{err:#}").contains("prometheus"), "{err:#}");
+        assert!(format!("{err:#}").contains("otlp"), "{err:#}");
         assert!(current().is_empty());
 
         for (cfg, want) in [
@@ -652,14 +548,14 @@ mod tests {
     #[test]
     fn args_config() {
         let args = StatsArgs {
-            statsd: Some("off".into()),
-            prometheus: Some("9100".into()),
+            statsd: Some("9100".into()),
+            otlp_metrics: Some(String::new()),
             ..StatsArgs::default()
         };
         let c = args.config("prog", "v1");
         assert_eq!(c.prefix, "prog");
-        assert_eq!(c.statsd, None);
-        assert_eq!(c.prometheus.as_deref(), Some(":9100"));
+        assert_eq!(c.statsd.as_deref(), Some("localhost:9100"));
+        assert_eq!(c.otlp, None, "empty is off");
         assert!(c.enabled());
         assert!(
             !StatsArgs::default().config("prog", "v1").enabled(),
@@ -694,21 +590,5 @@ mod tests {
                 "value {value:?}"
             );
         }
-        assert_eq!(
-            switch_addr("true", DEFAULT_PROMETHEUS).as_deref(),
-            Some(":9464")
-        );
-        assert_eq!(
-            switch_addr("9100", DEFAULT_PROMETHEUS).as_deref(),
-            Some(":9100")
-        );
-        assert_eq!(
-            switch_addr("127.0.0.1", DEFAULT_PROMETHEUS).as_deref(),
-            Some("127.0.0.1:9464")
-        );
-        assert_eq!(
-            switch_addr("0.0.0.0:8080", DEFAULT_PROMETHEUS).as_deref(),
-            Some("0.0.0.0:8080")
-        );
     }
 }

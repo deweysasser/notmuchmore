@@ -33,6 +33,12 @@ tests/diff/docker.sh   # compare with notmuch 0.40 in docker
 - **query.rs, sexp.rs, when.rs, date.rs**: the query languages and dates.
 - **search.rs, show.rs, address.rs, reply.rs, render.rs, emit.rs**: output.
 - **dump.rs, tagop.rs, config.rs, hooks.rs, setup.rs**: the rest of notmuch's commands.
+- **stats/**: the template's metrics module, kept close to the template's so its changes
+  merge. It differs in `StatsArgs` (no clap) and in leaving out Prometheus (`prometheus.rs`
+  deleted, by Dewey's decision: no endpoints in a CLI; `hyper` stays only for `hyper::Uri`). `cli.rs` (`Metrics`)
+  reads the options and env vars, and only when one is set starts a Tokio runtime for the
+  backends and a `tracing` subscriber for their warnings; the command itself stays synchronous.
+  `tests/stats.rs` runs the binary.
 
 ## Development process
 
