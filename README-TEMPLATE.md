@@ -9,6 +9,7 @@ A template repository for Rust CLI programs, with batteries included.
   cancelled on SIGINT/SIGTERM
 - **Structured logging**: [tracing](https://docs.rs/tracing) on stderr, human-readable in a terminal and JSON
   elsewhere, with field layouts for Datadog, Elastic (ECS), Google Cloud, Loki, OpenTelemetry and VictoriaLogs
+- **Metrics**: one API (`stats::count`, `gauge`, `observe`) sending to StatsD, Prometheus and OpenTelemetry (OTLP), each off until its switch is set, any number at once
 - **Unix exit codes**: 0, 1 for errors, 2 for usage errors, 128+N for signal N
 - **Version from git**: `build.rs` embeds a semver string derived from `git describe`
 - **Testing**: the whole program runs in-process with captured stdout/stderr; end-to-end tests run the binary
@@ -16,9 +17,11 @@ A template repository for Rust CLI programs, with batteries included.
 - **Releases**: static Linux (musl), macOS and Windows binaries for amd64 and arm64, a changelog, and a
   distroless container image on ghcr.io
 
-It is the Rust counterpart of [golang-program](https://github.com/deweysasser/golang-program): flags,
-environment variables, log layouts, exit codes and the release process match, so deployments
-don't care which language a tool is written in.
+It is the Rust counterpart of [golang-program](https://github.com/deweysasser/golang-program). The two
+have the same logging flags and environment variables, `--log-target` layouts, exit codes and release
+process, so deployments configure them the same way. Rust additions: `--log-level` also accepts
+tracing directives and falls back to `RUST_LOG`, and JSON logs carry the emitting module (the
+**Module** column below). Keep shared behavior in step: a change to it belongs in both.
 
 ## Getting Started
 
@@ -157,6 +160,47 @@ Fields of enclosing spans are included, the innermost span winning on name clash
 
 The **Error** column is where a field named `error` goes, e.g. `tracing::error!(error = %e, "failed")`.
 
+## Metrics
+
+Record metrics with the `stats` module. Every backend that is on receives every measurement;
+with none on, the calls do nothing.
+
+```rust
+use crate::stats;
+
+stats::count("jobs.done", 1, &[("queue", queue)]);
+stats::gauge("queue.depth", depth as f64, &[]);
+let started = std::time::Instant::now();
+// ...
+stats::since("job.duration", started, &[]); // a histogram, in seconds
+```
+
+| Flag | Env | Backend |
+|---|---|---|
+| `--statsd[=HOST[:PORT]]` | `STATSD_ADDR` | StatsD over UDP, DogStatsD tags (`name:1\|c\|#queue:fast`); default `localhost:8125` |
+| `--prometheus[=[HOST:]PORT]` | `PROMETHEUS_LISTEN` | Serves `/metrics`; default `:9464`. For long-running programs |
+| `--otlp-metrics <URL>` | `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | OTLP/HTTP, e.g. `http://localhost:4318/v1/metrics` |
+| `--stats-prefix <PREFIX>` | `STATS_PREFIX` | Prefix for every name; default the program name |
+
+`--statsd` and `--prometheus` work bare, with the conventional address, or with a value after
+`=` (`--statsd=metrics-host`, `--prometheus=9100`); a missing host or port is filled from the
+default. Their env vars take the same values or `true`/`false` (`STATSD_ADDR=true`).
+8125 is the port every StatsD daemon and agent listens on. Prometheus has no default port for
+applications (its own server uses 9090), so 9464, the port of OpenTelemetry's Prometheus
+exporter, is used.
+
+- Nothing is sent and no port is opened unless a switch is set. Each one that is set runs alongside the others.
+- If a backend can't start (port in use, bad URL), the program exits 1 before running the command.
+- StatsD and OTLP are buffered and flushed on exit, so short-lived programs still deliver.
+  OTLP also exports every `OTEL_METRIC_EXPORT_INTERVAL` (default 60s), and honors the standard
+  `OTEL_EXPORTER_OTLP_*` variables (headers, timeout, compression) and `OTEL_SERVICE_NAME`/`OTEL_RESOURCE_ATTRIBUTES`.
+  https uses rustls with aws-lc-rs, which supports post-quantum key exchange.
+- Names are dot-separated and prefixed: `rust-program.jobs.done` in StatsD and OTLP,
+  `rust_program_jobs_done_total` in Prometheus (counters get `_total`). Prometheus also serves
+  `process_*` metrics on Linux.
+- Prometheus fixes a metric's labels at first use; later uses of that name with other tag keys are dropped, with a warning.
+- Keep tag values low-cardinality: each distinct value is a separate series.
+
 ## Building and Testing
 
 ```bash
@@ -188,16 +232,19 @@ in `Cargo.toml` is used.
 
 ## CI/CD and Releases
 
-Three GitHub Actions workflows. Actions are pinned by commit SHA, downloaded tools are verified
-by checksum, and each job's token has only the permissions it needs.
+Three GitHub Actions workflows. **Nothing is published (images, release binaries) unless lint,
+the dependency audit and the tests on Linux, macOS and Windows pass.** Actions are pinned by commit
+SHA, downloaded tools are verified by checksum, and each job's token has only the permissions it needs.
 
-- **Build** (`build.yaml`, every push): lint, test and build; cargo-deny; then build and push a
-  container image tagged `branch-<name>`, so branch builds can't overwrite release tags.
-- **Test on all platforms** (`test-multiplatform.yaml`, pull requests): `cargo test` on Linux, macOS and Windows.
-- **Release** (`release.yml`, `v*` tags): a first job rejects tags that aren't versions; then binaries for linux/darwin/windows × amd64/arm64 (Linux
-  binaries are static musl builds), zipped; a changelog of the tagged version from Conventional
-  Commits; a GitHub Release (a draft for `-rc.` tags); and, after every platform's tests pass,
-  container images tagged with the version and, for non-prerelease tags, `latest` and `stable`.
+- **Checks** (`checks.yaml`, on pull requests from forks, called by Build and Release, or on demand): `make vet` (rustfmt,
+  clippy) and a build; cargo-deny; `cargo test` on Linux, macOS and Windows.
+- **Build** (`build.yaml`, every push): Checks, then build and push a container image tagged
+  `branch-<name>`, so branch builds can't overwrite release tags.
+- **Release** (`release.yml`, `v*` tags): a first job rejects tags that aren't versions; then Checks;
+  then binaries for linux/darwin/windows × amd64/arm64, each tested on its own runner before it is
+  built (Linux binaries are static musl builds), zipped; a changelog of the tagged version from
+  Conventional Commits; a GitHub Release (a draft for `-rc.` tags); and container images tagged with
+  the version and, for non-prerelease tags, `latest` and `stable`.
 
 The arm64 Linux and Windows builds use GitHub's arm64 runners, which are free for public repositories.
 
@@ -218,6 +265,7 @@ The container image is a static binary on `gcr.io/distroless/static:nonroot`: no
 │   ├── lib.rs               # App: parse, set up logging, run; exit codes
 │   ├── cli.rs               # Root command line and Command enum
 │   ├── logging.rs           # Logging flags, log targets, JSON formatter
+│   ├── stats/               # Metrics flags and API; statsd.rs, prometheus.rs, otlp.rs backends
 │   ├── io.rs                # Injectable stdout/stderr
 │   ├── signals.rs           # SIGINT/SIGTERM and exit statuses
 │   └── commands/

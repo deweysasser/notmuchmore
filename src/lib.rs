@@ -26,6 +26,7 @@ pub mod set;
 pub mod setup;
 pub mod sexp;
 pub mod show;
+pub mod stats;
 pub mod store;
 pub mod tagop;
 pub mod text;
