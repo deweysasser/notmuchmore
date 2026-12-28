@@ -99,6 +99,7 @@ fn batch_does_not_hold_the_lock_while_it_waits_for_input() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "no /dev/full")]
 fn a_dump_that_cannot_be_written_fails() {
     let h = Home::new(3);
     h.run(&["new"]);
@@ -175,6 +176,7 @@ fn sort_order() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS refuses names that aren't UTF-8")]
 fn file_names_that_are_not_text() {
     let h = Home::new(0);
     let dir = h.path().join("mail/in");
@@ -324,6 +326,7 @@ fn a_shared_index_directory_gives_the_group_its_files() {
 /// Without the setgid bit new files belong to the creator's own group, which
 /// may hold other people than the group of the directory.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "no /proc")]
 fn only_the_group_of_the_directory_gets_the_index() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
     let h = Home::new(1);
